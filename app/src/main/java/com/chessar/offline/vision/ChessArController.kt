@@ -49,7 +49,8 @@ data class ChessArUiState(
     val warnings: List<String> = emptyList(),
     val manualOverrides: Map<Int, Piece?> = emptyMap(),
     val analysis: EngineAnalysis? = null,
-    val isAnalyzing: Boolean = false
+    val isAnalyzing: Boolean = false,
+    val detectedHeads: List<DetectedHead> = emptyList()
 )
 
 /**
@@ -57,6 +58,7 @@ data class ChessArUiState(
  * - FP16 YOLO11s-pose + OpenCV empty-board detector + 60 FPS Lucas-Kanade optical flow
  * - FP16 YOLO11m pieces + CLAHE lighting normalization + top-2 class voting
  * - Automatic empty-board 3D AR virtual pieces simulation (for fun!)
+ * - Bundled offline ML Kit face detection for red AR hats on all detected humans
  * - Race-free White <-> Black turn switching + Stockfish 17 native NDK
  */
 class ChessArController(private val context: Context) {
@@ -68,12 +70,14 @@ class ChessArController(private val context: Context) {
     private var ortEnv: OrtEnvironment? = null
     private var poseTracker: BoardPoseTracker? = null
     private var pieceRecognizer: PieceRecognizer? = null
+    private val headDetector = HumanHeadDetector()
     private val stockfish = StockfishUciEngine()
 
     private val frameBusy = AtomicBoolean(false)
     private val turnVersion = AtomicLong(0L)
     private var lastPoseAiMs = 0L
     private var lastPieceAiMs = 0L
+    private var lastHeadDetectMs = 0L
     private var lastAnalyzedFen: String? = null
     private var analysisJob: Job? = null
     private var lastValidBoard: BoardState? = null
@@ -155,6 +159,12 @@ class ChessArController(private val context: Context) {
             }
             grayMat.release()
 
+            // 0. Detect all human heads for red AR hats (~11 Hz, works even without a chessboard in view)
+            val headsUpdate: List<DetectedHead>? = if (nowMs - lastHeadDetectMs >= 90L) {
+                lastHeadDetectMs = nowMs
+                headDetector.detectHeads(bitmap)
+            } else null
+
             val currentRotation = _uiState.value.rotationQuarterTurns
             val effectiveCorners = poseResult?.corners?.rotated(currentRotation)
             _uiState.update {
@@ -162,7 +172,8 @@ class ChessArController(private val context: Context) {
                     frameWidth = bitmap.width,
                     frameHeight = bitmap.height,
                     boardCorners = effectiveCorners ?: it.boardCorners,
-                    boardConfidence = poseResult?.confidence ?: it.boardConfidence
+                    boardConfidence = poseResult?.confidence ?: it.boardConfidence,
+                    detectedHeads = headsUpdate ?: it.detectedHeads
                 )
             }
 
@@ -500,6 +511,7 @@ class ChessArController(private val context: Context) {
         scope.cancel()
         poseTracker?.close()
         pieceRecognizer?.close()
+        headDetector.close()
         stockfish.close()
         ortEnv?.close()
     }

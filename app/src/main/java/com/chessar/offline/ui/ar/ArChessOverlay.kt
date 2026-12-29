@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import com.chessar.offline.chess.BoardState
@@ -35,6 +36,7 @@ import com.chessar.offline.chess.PieceType
 import com.chessar.offline.chess.Square
 import com.chessar.offline.vision.BoardCorners
 import com.chessar.offline.vision.BoardProjection
+import com.chessar.offline.vision.DetectedHead
 import com.chessar.offline.vision.Point2D
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -57,6 +59,7 @@ fun ArChessOverlay(
     analysis: EngineAnalysis?,
     isSimulatedBoard: Boolean,
     simulatedBoard: BoardState?,
+    detectedHeads: List<DetectedHead>,
     isManualCalibrationMode: Boolean,
     onManualCornerDrag: (Int, Point2D) -> Unit,
     modifier: Modifier = Modifier
@@ -107,9 +110,15 @@ fun ArChessOverlay(
                 )
             }
     ) {
-        if (corners == null || frameWidth <= 1 || frameHeight <= 1) return@Canvas
-
+        if (frameWidth <= 1 || frameHeight <= 1) return@Canvas
         val mapper = PreviewCoordinateMapper(frameWidth, frameHeight, size.width, size.height)
+
+        // 0. Fun AR Red Hats on every detected human head (works with or without a chessboard in view!)
+        for (head in detectedHeads) {
+            drawRedArHat(head, mapper)
+        }
+
+        if (corners == null) return@Canvas
         val screenCorners = BoardCorners(
             a8 = mapper.imageToScreenPoint(corners.a8),
             h8 = mapper.imageToScreenPoint(corners.h8),
@@ -497,13 +506,115 @@ private fun DrawScope.drawCornerLabel(text: String, x: Float, y: Float) {
     drawContext.canvas.nativeCanvas.drawText(text, x, y, paintText)
 }
 
+private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinateMapper) {
+    val pivot = mapper.imageToScreen(Point2D(head.centerX, head.topY + head.height * 0.04f))
+    val brimW = (head.width * mapper.scale * 1.55f).coerceIn(72f, size.width * 0.9f)
+    val brimH = (brimW * 0.24f).coerceAtLeast(18f)
+    val crownW = brimW * 0.64f
+    val crownH = (head.height * mapper.scale * 0.68f).coerceIn(44f, size.height * 0.45f)
+
+    rotate(degrees = -head.rollDegrees, pivot = pivot) {
+        val cx = pivot.x
+        val by = pivot.y
+
+        // 1. Soft shadow cast on the forehead
+        drawOval(
+            color = Color.Black.copy(alpha = 0.35f),
+            topLeft = Offset(cx - brimW * 0.48f, by - brimH * 0.15f),
+            size = Size(brimW * 0.96f, brimH * 0.85f)
+        )
+
+        // 2. Wide curved crimson brim
+        drawOval(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color(0xFF991B1B), Color(0xFFEF4444), Color(0xFFDC2626), Color(0xFF7F1D1D)),
+                startX = cx - brimW * 0.5f,
+                endX = cx + brimW * 0.5f
+            ),
+            topLeft = Offset(cx - brimW * 0.5f, by - brimH * 0.52f),
+            size = Size(brimW, brimH)
+        )
+        drawOval(
+            color = Color(0xFFFCA5A5).copy(alpha = 0.65f),
+            topLeft = Offset(cx - brimW * 0.5f, by - brimH * 0.52f),
+            size = Size(brimW, brimH),
+            style = Stroke(width = 2.5f)
+        )
+
+        // 3. Sculpted crimson crown (classic fedora dome with soft pinch at top)
+        val crownPath = Path().apply {
+            moveTo(cx - crownW * 0.52f, by - brimH * 0.05f)
+            cubicTo(
+                cx - crownW * 0.54f, by - crownH * 0.65f,
+                cx - crownW * 0.38f, by - crownH * 1.02f,
+                cx - crownW * 0.16f, by - crownH * 0.96f
+            )
+            quadraticBezierTo(cx, by - crownH * 0.84f, cx + crownW * 0.16f, by - crownH * 0.96f)
+            cubicTo(
+                cx + crownW * 0.38f, by - crownH * 1.02f,
+                cx + crownW * 0.54f, by - crownH * 0.65f,
+                cx + crownW * 0.52f, by - brimH * 0.05f
+            )
+            quadraticBezierTo(cx, by + brimH * 0.18f, cx - crownW * 0.52f, by - brimH * 0.05f)
+            close()
+        }
+        drawPath(
+            path = crownPath,
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color(0xFFB91C1C), Color(0xFFEF4444), Color(0xFFDC2626), Color(0xFF991B1B)),
+                startX = cx - crownW * 0.55f,
+                endX = cx + crownW * 0.55f
+            )
+        )
+        drawPath(
+            path = crownPath,
+            color = Color(0xFF7F1D1D),
+            style = Stroke(width = 2.5f, join = StrokeJoin.Round)
+        )
+
+        // 4. Dark ribbon band + gold buckle accent
+        val bandH = (crownH * 0.18f).coerceAtLeast(8f)
+        val bandTop = by - bandH - brimH * 0.02f
+        val bandPath = Path().apply {
+            moveTo(cx - crownW * 0.51f, bandTop)
+            quadraticBezierTo(cx, bandTop + bandH * 0.45f, cx + crownW * 0.51f, bandTop)
+            lineTo(cx + crownW * 0.52f, bandTop + bandH)
+            quadraticBezierTo(cx, bandTop + bandH * 1.45f, cx - crownW * 0.52f, bandTop + bandH)
+            close()
+        }
+        drawPath(bandPath, color = Color(0xFF1E293B))
+
+        // Gold buckle on the left of the ribbon
+        val buckleW = bandH * 1.15f
+        val buckleX = cx - crownW * 0.24f
+        val buckleY = bandTop + bandH * 0.18f
+        drawRect(
+            color = Color(0xFFF59E0B),
+            topLeft = Offset(buckleX, buckleY),
+            size = Size(buckleW, bandH * 0.85f),
+            style = Stroke(width = 3f)
+        )
+
+        // 5. Glossy highlight on left side of crown
+        val shinePath = Path().apply {
+            moveTo(cx - crownW * 0.30f, by - crownH * 0.78f)
+            quadraticBezierTo(cx - crownW * 0.36f, by - crownH * 0.50f, cx - crownW * 0.31f, by - crownH * 0.28f)
+        }
+        drawPath(
+            path = shinePath,
+            color = Color.White.copy(alpha = 0.28f),
+            style = Stroke(width = (crownW * 0.06f).coerceIn(3f, 8f), cap = StrokeCap.Round)
+        )
+    }
+}
+
 private class PreviewCoordinateMapper(
     private val imgW: Int,
     private val imgH: Int,
     private val viewW: Float,
     private val viewH: Float
 ) {
-    private val scale = max(viewW / imgW.toFloat(), viewH / imgH.toFloat())
+    val scale = max(viewW / imgW.toFloat(), viewH / imgH.toFloat())
     private val offsetX = (viewW - imgW * scale) * 0.5f
     private val offsetY = (viewH - imgH * scale) * 0.5f
 

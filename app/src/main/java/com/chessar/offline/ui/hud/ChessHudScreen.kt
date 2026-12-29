@@ -118,7 +118,7 @@ fun ChessHudScreen(controller: ChessArController) {
             }
         )
 
-        // 2. 3D AR Overlay (real move arrow + virtual 3D pieces when board is empty)
+        // 2. 3D AR Overlay (real move arrow + virtual 3D pieces when board is empty + red hats on humans)
         ArChessOverlay(
             corners = state.boardCorners,
             frameWidth = state.frameWidth,
@@ -126,6 +126,7 @@ fun ChessHudScreen(controller: ChessArController) {
             analysis = state.analysis,
             isSimulatedBoard = state.isSimulatedBoard,
             simulatedBoard = state.simulatedBoard,
+            detectedHeads = state.detectedHeads,
             isManualCalibrationMode = state.isManualCalibrationMode,
             onManualCornerDrag = controller::updateManualCorner
         )
