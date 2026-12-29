@@ -1,0 +1,230 @@
+package com.chessar.offline.chess
+
+enum class PieceColor(val fenChar: Char) {
+    WHITE('w'),
+    BLACK('b');
+
+    fun opposite(): PieceColor = if (this == WHITE) BLACK else WHITE
+}
+
+enum class PieceType(val fenUpper: Char, val value: Int) {
+    PAWN('P', 1),
+    KNIGHT('N', 3),
+    BISHOP('B', 3),
+    ROOK('R', 5),
+    QUEEN('Q', 9),
+    KING('K', 100);
+
+    companion object {
+        fun fromFenChar(c: Char): Piece? {
+            val color = if (c.isUpperCase()) PieceColor.WHITE else PieceColor.BLACK
+            val type = entries.firstOrNull { it.fenUpper == c.uppercaseChar() } ?: return null
+            return Piece(color, type)
+        }
+    }
+}
+
+data class Piece(val color: PieceColor, val type: PieceType) {
+    val fenChar: Char
+        get() = if (color == PieceColor.WHITE) type.fenUpper else type.fenUpper.lowercaseChar()
+
+    val unicodeSymbol: String
+        get() = when (color) {
+            PieceColor.WHITE -> when (type) {
+                PieceType.KING -> "♔"
+                PieceType.QUEEN -> "♕"
+                PieceType.ROOK -> "♖"
+                PieceType.BISHOP -> "♗"
+                PieceType.KNIGHT -> "♘"
+                PieceType.PAWN -> "♙"
+            }
+            PieceColor.BLACK -> when (type) {
+                PieceType.KING -> "♚"
+                PieceType.QUEEN -> "♛"
+                PieceType.ROOK -> "♜"
+                PieceType.BISHOP -> "♝"
+                PieceType.KNIGHT -> "♞"
+                PieceType.PAWN -> "♟"
+            }
+        }
+}
+
+/**
+ * Chess square with file in 0..7 ('a'..'h') and rank in 0..7 ('1'..'8').
+ * Index = rank * 8 + file (0 = a1, 7 = h1, 56 = a8, 63 = h8).
+ */
+data class Square(val file: Int, val rank: Int) {
+    init {
+        require(file in 0..7 && rank in 0..7) { "Invalid square ($file, $rank)" }
+    }
+
+    val index: Int get() = rank * 8 + file
+
+    val algebraic: String get() = "${('a' + file)}${rank + 1}"
+
+    companion object {
+        fun fromIndex(index: Int): Square = Square(index % 8, index / 8)
+
+        fun fromAlgebraic(s: String): Square? {
+            if (s.length < 2) return null
+            val f = s[0].lowercaseChar() - 'a'
+            val r = s[1] - '1'
+            if (f !in 0..7 || r !in 0..7) return null
+            return Square(f, r)
+        }
+    }
+}
+
+data class ChessMove(
+    val from: Square,
+    val to: Square,
+    val promotion: PieceType? = null
+) {
+    val uci: String
+        get() = buildString {
+            append(from.algebraic)
+            append(to.algebraic)
+            if (promotion != null) append(promotion.fenUpper.lowercaseChar())
+        }
+
+    companion object {
+        fun fromUci(uci: String): ChessMove? {
+            if (uci.length < 4) return null
+            val from = Square.fromAlgebraic(uci.substring(0, 2)) ?: return null
+            val to = Square.fromAlgebraic(uci.substring(2, 4)) ?: return null
+            val promo = if (uci.length >= 5) {
+                when (uci[4].lowercaseChar()) {
+                    'q' -> PieceType.QUEEN
+                    'r' -> PieceType.ROOK
+                    'b' -> PieceType.BISHOP
+                    'n' -> PieceType.KNIGHT
+                    else -> null
+                }
+            } else null
+            return ChessMove(from, to, promo)
+        }
+    }
+}
+
+data class BoardState(
+    val squares: List<Piece?>, // 64 elements indexed by rank * 8 + file (0=a1 .. 63=h8)
+    val sideToMove: PieceColor = PieceColor.WHITE,
+    val castlingRights: String = "-",
+    val enPassant: String = "-",
+    val halfMoveClock: Int = 0,
+    val fullMoveNumber: Int = 1
+) {
+    init {
+        require(squares.size == 64) { "Board must have 64 squares" }
+    }
+
+    operator fun get(square: Square): Piece? = squares[square.index]
+    operator fun get(file: Int, rank: Int): Piece? = squares[rank * 8 + file]
+
+    fun withPiece(square: Square, piece: Piece?): BoardState {
+        val copy = squares.toMutableList()
+        copy[square.index] = piece
+        return copy(squares = copy)
+    }
+
+    fun toFen(): String {
+        val sb = StringBuilder()
+        for (rank in 7 downTo 0) {
+            var empty = 0
+            for (file in 0..7) {
+                val p = squares[rank * 8 + file]
+                if (p == null) {
+                    empty++
+                } else {
+                    if (empty > 0) {
+                        sb.append(empty)
+                        empty = 0
+                    }
+                    sb.append(p.fenChar)
+                }
+            }
+            if (empty > 0) sb.append(empty)
+            if (rank > 0) sb.append('/')
+        }
+        sb.append(' ').append(sideToMove.fenChar)
+        sb.append(' ').append(castlingRights.ifEmpty { "-" })
+        sb.append(' ').append(enPassant.ifEmpty { "-" })
+        sb.append(' ').append(halfMoveClock)
+        sb.append(' ').append(fullMoveNumber)
+        return sb.toString()
+    }
+
+    companion object {
+        fun fromFen(fen: String): BoardState? {
+            val parts = fen.trim().split(Regex("\\s+"))
+            if (parts.isEmpty()) return null
+            val ranks = parts[0].split('/')
+            if (ranks.size != 8) return null
+            val squares = MutableList<Piece?>(64) { null }
+            for (fenRankIdx in 0..7) {
+                val rank = 7 - fenRankIdx
+                var file = 0
+                for (ch in ranks[fenRankIdx]) {
+                    if (ch in '1'..'8') {
+                        file += (ch - '0')
+                    } else {
+                        if (file >= 8) return null
+                        val piece = PieceType.fromFenChar(ch) ?: return null
+                        squares[rank * 8 + file] = piece
+                        file++
+                    }
+                }
+                if (file != 8) return null
+            }
+            val side = if (parts.getOrNull(1) == "b") PieceColor.BLACK else PieceColor.WHITE
+            val castling = parts.getOrNull(2) ?: "-"
+            val ep = parts.getOrNull(3) ?: "-"
+            val half = parts.getOrNull(4)?.toIntOrNull() ?: 0
+            val full = parts.getOrNull(5)?.toIntOrNull() ?: 1
+            return BoardState(squares, side, castling, ep, half, full)
+        }
+
+        fun startingPosition(): BoardState =
+            fromFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")!!
+    }
+}
+
+data class ScoredMove(
+    val move: ChessMove,
+    val centipawns: Int? = null,
+    val mateIn: Int? = null,
+    val depth: Int = 0,
+    val pv: List<String> = emptyList()
+) {
+    fun formatEval(sideToMove: PieceColor): String {
+        val sign = if (sideToMove == PieceColor.WHITE) 1 else -1
+        if (mateIn != null) {
+            val whiteMate = mateIn * sign
+            return if (whiteMate > 0) "M$whiteMate" else "-M${-whiteMate}"
+        }
+        val cp = (centipawns ?: 0) * sign
+        val pawns = cp / 100.0
+        return if (cp >= 0) String.format("+%.1f", pawns) else String.format("%.1f", pawns)
+    }
+
+    /** Normalized White advantage in [0f, 1f] for the vertical evaluation bar. */
+    fun whiteAdvantageRatio(sideToMove: PieceColor): Float {
+        val sign = if (sideToMove == PieceColor.WHITE) 1 else -1
+        if (mateIn != null) {
+            return if (mateIn * sign > 0) 0.98f else 0.02f
+        }
+        val cp = ((centipawns ?: 0) * sign).toFloat()
+        // Smooth sigmoid-like mapping: +-500 cp maps near 0.9 / 0.1
+        val normalized = 1f / (1f + kotlin.math.exp(-cp / 250f))
+        return normalized.coerceIn(0.03f, 0.97f)
+    }
+}
+
+data class EngineAnalysis(
+    val fen: String,
+    val sideToMove: PieceColor,
+    val bestMove: ScoredMove?,
+    val secondaryMove: ScoredMove? = null,
+    val isCapture: Boolean = false,
+    val isCheck: Boolean = false
+)
