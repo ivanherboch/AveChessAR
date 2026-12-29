@@ -25,10 +25,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.opencv.android.OpenCVLoader
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class ChessArUiState(
     val isReady: Boolean = false,
-    val statusMessage: String = "Initialisation hors-ligne (Stockfish + IA)…",
+    val statusMessage: String = "Démarrage hors-ligne…",
     val frameWidth: Int = 1,
     val frameHeight: Int = 1,
     val boardCorners: BoardCorners? = null,
@@ -37,24 +38,18 @@ data class ChessArUiState(
     val sideToMove: PieceColor = PieceColor.WHITE,
     val isPositionLocked: Boolean = false,
     val isManualCalibrationMode: Boolean = false,
-    val showSecondaryMove: Boolean = true,
-    val showGridOverlay: Boolean = true,
+    val showMiniBoard: Boolean = false,
     val handDetected: Boolean = false,
     val detectedBoard: BoardState? = null,
     val isBoardValid: Boolean = false,
     val warnings: List<String> = emptyList(),
     val manualOverrides: Map<Int, Piece?> = emptyMap(),
     val analysis: EngineAnalysis? = null,
-    val isAnalyzing: Boolean = false,
-    val lastDetectedMoveUci: String? = null
+    val isAnalyzing: Boolean = false
 )
 
 /**
- * Coordinates the 100% offline real-time pipeline:
- * CameraX frame -> BoardPoseTracker (60 FPS optical flow + YOLO11s-pose)
- *               -> PieceRecognizer (YOLO11m + temporal voting + Hand occlusion guard)
- *               -> FenSanitizer + ChessRules (auto-turn transition on physical move)
- *               -> Stockfish 17 native NDK (MultiPV=2)
+ * Coordinates the 100% offline real-time pipeline with race-free White/Black turn switching.
  */
 class ChessArController(private val context: Context) {
 
@@ -68,23 +63,25 @@ class ChessArController(private val context: Context) {
     private val stockfish = StockfishUciEngine()
 
     private val frameBusy = AtomicBoolean(false)
+    private val turnVersion = AtomicLong(0L)
     private var lastPoseAiMs = 0L
     private var lastPieceAiMs = 0L
     private var lastAnalyzedFen: String? = null
     private var analysisJob: Job? = null
     private var lastValidBoard: BoardState? = null
+    private var pendingPlayedMoveUci: String? = null
 
     fun initialize() {
         scope.launch(Dispatchers.IO) {
             try {
                 OpenCVLoader.initLocal()
-                _uiState.update { it.copy(statusMessage = "Chargement des réseaux IA hors-ligne…") }
+                _uiState.update { it.copy(statusMessage = "Chargement de l'IA…") }
                 val env = OrtEnvironment.getEnvironment()
                 ortEnv = env
                 poseTracker = BoardPoseTracker(context, env)
                 pieceRecognizer = PieceRecognizer(context, env)
 
-                _uiState.update { it.copy(statusMessage = "Démarrage de Stockfish 17 (NNUE)…") }
+                _uiState.update { it.copy(statusMessage = "Démarrage de Stockfish…") }
                 val (bigNet, smallNet) = StockfishUciEngine.extractNnueFiles(context)
                 val ok = stockfish.initialize(
                     bigNetPath = bigNet.absolutePath,
@@ -98,15 +95,15 @@ class ChessArController(private val context: Context) {
                     it.copy(
                         isReady = ok,
                         statusMessage = if (ok) {
-                            "Filmez l'échiquier pour détecter la position"
+                            "Filmez tout l'échiquier"
                         } else {
-                            "Erreur d'initialisation de Stockfish"
+                            "Erreur de démarrage Stockfish"
                         }
                     )
                 }
             } catch (e: Exception) {
                 _uiState.update {
-                    it.copy(isReady = false, statusMessage = "Erreur init : ${e.message}")
+                    it.copy(isReady = false, statusMessage = "Erreur : ${e.message}")
                 }
             }
         }
@@ -124,17 +121,17 @@ class ChessArController(private val context: Context) {
             val nowSec = nowMs / 1000.0
             val tracker = poseTracker ?: return
             val recognizer = pieceRecognizer ?: return
-            val state = _uiState.value
+            val startState = _uiState.value
 
             val grayMat = tracker.bitmapToGrayMat(bitmap)
 
-            // 1. Track board corners: AI keyframe every 450ms (unless manual calibration), optical flow in between
+            // 1. Track board corners (AI keyframes + 60 FPS Lucas-Kanade optical flow)
             var poseResult: PoseDetectionResult? = null
-            if (state.isManualCalibrationMode) {
-                poseResult = state.boardCorners?.let { PoseDetectionResult(it, 1f, fromOpticalFlow = false) }
+            if (startState.isManualCalibrationMode) {
+                poseResult = startState.boardCorners?.let { PoseDetectionResult(it, 1f, fromOpticalFlow = false) }
                 tracker.updatePrevGray(grayMat)
             } else {
-                val shouldRunPoseAi = state.boardCorners == null || (nowMs - lastPoseAiMs >= 450L)
+                val shouldRunPoseAi = startState.boardCorners == null || (nowMs - lastPoseAiMs >= 450L)
                 if (shouldRunPoseAi) {
                     poseResult = tracker.detectCornersWithAi(bitmap, nowSec)
                     if (poseResult != null) {
@@ -149,7 +146,8 @@ class ChessArController(private val context: Context) {
             }
             grayMat.release()
 
-            val effectiveCorners = poseResult?.corners?.rotated(state.rotationQuarterTurns)
+            val currentRotation = _uiState.value.rotationQuarterTurns
+            val effectiveCorners = poseResult?.corners?.rotated(currentRotation)
             _uiState.update {
                 it.copy(
                     frameWidth = bitmap.width,
@@ -159,64 +157,85 @@ class ChessArController(private val context: Context) {
                 )
             }
 
-            // 2. Recognize pieces every 280ms when corners are available and position is not locked
-            if (effectiveCorners != null && !state.isPositionLocked && !state.isManualCalibrationMode &&
+            // 2. Recognize pieces every 280ms when unlocked
+            val latestState = _uiState.value
+            if (effectiveCorners != null && !latestState.isPositionLocked && !latestState.isManualCalibrationMode &&
                 (nowMs - lastPieceAiMs >= 280L)
             ) {
                 lastPieceAiMs = nowMs
+                val versionBeforeRec = turnVersion.get()
                 val rec = recognizer.recognize(bitmap, effectiveCorners)
+
                 if (rec.handDetected) {
                     _uiState.update {
                         it.copy(
                             handDetected = true,
-                            statusMessage = "Main détectée — pause de l'analyse"
+                            statusMessage = "Main détectée…"
                         )
                     }
                 } else {
+                    // Always read the freshest sideToMove so a tap during inference is NEVER overwritten
+                    val freshState = _uiState.value
+                    val activeSide = freshState.sideToMove
+
                     val sanitized = FenSanitizer.sanitize(
                         squareCandidates = rec.squareCandidates,
-                        preferredSideToMove = state.sideToMove,
-                        manualOverrides = state.manualOverrides
+                        preferredSideToMove = activeSide,
+                        manualOverrides = freshState.manualOverrides,
+                        allowAutoTurnSwitch = false
                     )
 
                     var finalBoard = sanitized.board
-                    var nextSide = sanitized.board.sideToMove
-                    var detectedMoveUci: String? = state.lastDetectedMoveUci
+                    var nextSide = activeSide
 
-                    // Auto-detect if a single legal move was just played on the physical board
+                    // Auto-flip turn only if the same legal physical move is confirmed on 2 consecutive frames
                     val prevValid = lastValidBoard
-                    if (sanitized.isValid && prevValid != null && prevValid.squares != finalBoard.squares) {
+                    if (sanitized.isValid && prevValid != null &&
+                        prevValid.sideToMove == activeSide &&
+                        prevValid.squares != finalBoard.squares &&
+                        versionBeforeRec == turnVersion.get()
+                    ) {
                         val played = ChessRules.detectPlayedMove(prevValid, finalBoard.squares)
                         if (played != null) {
-                            nextSide = prevValid.sideToMove.opposite()
-                            finalBoard = finalBoard.copy(sideToMove = nextSide)
-                            detectedMoveUci = played.uci
+                            if (pendingPlayedMoveUci == played.uci) {
+                                nextSide = activeSide.opposite()
+                                finalBoard = finalBoard.copy(sideToMove = nextSide)
+                                pendingPlayedMoveUci = null
+                            } else {
+                                pendingPlayedMoveUci = played.uci
+                            }
+                        } else {
+                            pendingPlayedMoveUci = null
                         }
+                    } else {
+                        pendingPlayedMoveUci = null
                     }
 
                     val isValidNow = ChessRules.isPositionValidForEngine(finalBoard)
                     if (isValidNow) lastValidBoard = finalBoard
 
+                    val sideLabel = if (nextSide == PieceColor.WHITE) "Blancs" else "Noirs"
                     val statusMsg = when {
-                        isValidNow -> "Position reconnue (${rec.totalPiecesDetected} pièces)"
+                        isValidNow -> "Coup conseillé pour les $sideLabel"
                         sanitized.warnings.isNotEmpty() -> sanitized.warnings.first()
-                        else -> "Ajustez l'angle pour voir tout l'échiquier"
+                        else -> "Filmez tout l'échiquier"
                     }
 
-                    _uiState.update {
-                        it.copy(
-                            handDetected = false,
-                            detectedBoard = finalBoard,
-                            isBoardValid = isValidNow,
-                            sideToMove = nextSide,
-                            warnings = sanitized.warnings,
-                            lastDetectedMoveUci = detectedMoveUci,
-                            statusMessage = statusMsg
-                        )
-                    }
-
-                    if (isValidNow) {
-                        triggerStockfishAnalysis(finalBoard)
+                    // Only commit sideToMove change if user didn't tap the turn switcher concurrently
+                    if (versionBeforeRec == turnVersion.get()) {
+                        _uiState.update {
+                            it.copy(
+                                handDetected = false,
+                                detectedBoard = finalBoard,
+                                isBoardValid = isValidNow,
+                                sideToMove = nextSide,
+                                warnings = sanitized.warnings,
+                                statusMessage = statusMsg
+                            )
+                        }
+                        if (isValidNow) {
+                            triggerStockfishAnalysis(finalBoard, versionBeforeRec)
+                        }
                     }
                 }
             }
@@ -231,50 +250,66 @@ class ChessArController(private val context: Context) {
     }
 
     fun setSideToMove(color: PieceColor) {
+        val newVersion = turnVersion.incrementAndGet()
+        pendingPlayedMoveUci = null
+        lastAnalyzedFen = null
+        analysisJob?.cancel()
+        stockfish.requestStop()
+
+        val sideLabel = if (color == PieceColor.WHITE) "Blancs" else "Noirs"
+        var boardToAnalyze: BoardState? = null
+
         _uiState.update { current ->
             val updatedBoard = current.detectedBoard?.copy(sideToMove = color)
-            current.copy(sideToMove = color, detectedBoard = updatedBoard)
+            val validForNewSide = updatedBoard != null && ChessRules.isPositionValidForEngine(updatedBoard)
+            if (validForNewSide) {
+                boardToAnalyze = updatedBoard
+            }
+            val msg = when {
+                updatedBoard == null -> "Trait aux $sideLabel — filmez l'échiquier"
+                validForNewSide -> "Calcul pour les $sideLabel…"
+                ChessRules.isInCheck(updatedBoard, color.opposite()) -> {
+                    val opp = if (color == PieceColor.WHITE) "noir" else "blanc"
+                    "Impossible : le Roi $opp est en échec"
+                }
+                else -> "Position incomplète — filmez tout l'échiquier"
+            }
+            current.copy(
+                sideToMove = color,
+                detectedBoard = updatedBoard,
+                isBoardValid = validForNewSide,
+                analysis = null,
+                isAnalyzing = validForNewSide,
+                statusMessage = msg
+            )
         }
-        val board = _uiState.value.detectedBoard
-        if (board != null && ChessRules.isPositionValidForEngine(board)) {
-            lastValidBoard = board
-            lastAnalyzedFen = null
-            triggerStockfishAnalysis(board)
+
+        val validBoard = boardToAnalyze
+        if (validBoard != null) {
+            lastValidBoard = validBoard
+            triggerStockfishAnalysis(validBoard, newVersion)
         }
     }
 
     fun rotateBoardClockwise() {
         pieceRecognizer?.resetTemporalVotes()
         lastAnalyzedFen = null
+        lastValidBoard = null
         _uiState.update {
             it.copy(
                 rotationQuarterTurns = (it.rotationQuarterTurns + 1) % 4,
-                manualOverrides = emptyMap()
+                manualOverrides = emptyMap(),
+                analysis = null
             )
         }
     }
 
-    fun flipBoard180() {
-        pieceRecognizer?.resetTemporalVotes()
-        lastAnalyzedFen = null
-        _uiState.update {
-            it.copy(
-                rotationQuarterTurns = (it.rotationQuarterTurns + 2) % 4,
-                manualOverrides = emptyMap()
-            )
-        }
+    fun toggleMiniBoard() {
+        _uiState.update { it.copy(showMiniBoard = !it.showMiniBoard) }
     }
 
     fun toggleLockPosition() {
         _uiState.update { it.copy(isPositionLocked = !it.isPositionLocked) }
-    }
-
-    fun toggleSecondaryMove() {
-        _uiState.update { it.copy(showSecondaryMove = !it.showSecondaryMove) }
-    }
-
-    fun toggleGridOverlay() {
-        _uiState.update { it.copy(showGridOverlay = !it.showGridOverlay) }
     }
 
     fun toggleManualCalibration() {
@@ -289,12 +324,13 @@ class ChessArController(private val context: Context) {
             if (!entering) {
                 poseTracker?.setManualCorners(defaultCorners, null)
                 pieceRecognizer?.resetTemporalVotes()
+                lastAnalyzedFen = null
             }
             current.copy(
                 isManualCalibrationMode = entering,
                 boardCorners = defaultCorners,
                 rotationQuarterTurns = if (entering) 0 else current.rotationQuarterTurns,
-                statusMessage = if (entering) "Glissez les 4 coins sur a8, h8, h1, a1" else "Calibration appliquée"
+                statusMessage = if (entering) "Placez les 4 coins sur l'échiquier" else "Coins validés"
             )
         }
     }
@@ -314,6 +350,7 @@ class ChessArController(private val context: Context) {
     }
 
     fun setManualSquarePiece(square: Square, piece: Piece?) {
+        val currentVersion = turnVersion.get()
         _uiState.update { current ->
             val overrides = current.manualOverrides.toMutableMap()
             overrides[square.index] = piece
@@ -330,29 +367,34 @@ class ChessArController(private val context: Context) {
         if (board != null && ChessRules.isPositionValidForEngine(board)) {
             lastValidBoard = board
             lastAnalyzedFen = null
-            triggerStockfishAnalysis(board)
+            triggerStockfishAnalysis(board, currentVersion)
         }
     }
 
     fun clearManualOverrides() {
         pieceRecognizer?.resetTemporalVotes()
         lastAnalyzedFen = null
-        _uiState.update { it.copy(manualOverrides = emptyMap()) }
+        _uiState.update { it.copy(manualOverrides = emptyMap(), analysis = null) }
     }
 
-    private fun triggerStockfishAnalysis(board: BoardState) {
+    private fun triggerStockfishAnalysis(board: BoardState, expectedTurnVersion: Long) {
         val fen = board.toFen()
         if (fen == lastAnalyzedFen) return
         lastAnalyzedFen = fen
         analysisJob?.cancel()
+        stockfish.requestStop()
         analysisJob = scope.launch {
             _uiState.update { it.copy(isAnalyzing = true) }
             val result = stockfish.analyzePosition(board, moveTimeMs = 350)
-            if (result != null) {
+            // Guard against stale results if the user switched White <-> Black while Stockfish was running
+            if (expectedTurnVersion != turnVersion.get()) return@launch
+            val sideLabel = if (board.sideToMove == PieceColor.WHITE) "Blancs" else "Noirs"
+            if (result != null && result.sideToMove == _uiState.value.sideToMove) {
                 _uiState.update {
                     it.copy(
                         analysis = result,
-                        isAnalyzing = false
+                        isAnalyzing = false,
+                        statusMessage = "Coup conseillé pour les $sideLabel"
                     )
                 }
             } else {

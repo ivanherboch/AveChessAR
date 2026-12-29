@@ -38,13 +38,11 @@ import kotlin.math.max
 import kotlin.math.sin
 
 /**
- * 60 FPS Augmented Reality overlay drawn over the live CameraX preview.
- * Uses 6-DoF homographic pose decomposition to render:
- * - Subtle perspective grid + semantic corner markers (a8, h8, h1, a1)
- * - Ground-plane glowing halos on the source and target squares (Z = 0)
- * - 3D parabolic elevated move arrow arcing ABOVE physical chess pieces (Z > 0) with cast shadow (Z = 0)
- * - Animated pulse travelling along the 3D arc + floating tactical badge (+1.8, M3, Prise)
- * - Optional secondary alternative move arrow (MultiPV = 2)
+ * Clean 60 FPS Augmented Reality overlay:
+ * - Subtle outer border around the detected chessboard (full grid only during manual corner calibration)
+ * - Ground halos on departure & arrival squares (Z = 0)
+ * - Single crisp 3D parabolic arrow arcing over pieces (Z > 0) with cast shadow (Z = 0)
+ * - Readable floating label above the arrival square (e.g. "D1 → H5")
  */
 @Composable
 fun ArChessOverlay(
@@ -52,8 +50,6 @@ fun ArChessOverlay(
     frameWidth: Int,
     frameHeight: Int,
     analysis: EngineAnalysis?,
-    showGrid: Boolean,
-    showSecondaryMove: Boolean,
     isManualCalibrationMode: Boolean,
     onManualCornerDrag: (Int, Point2D) -> Unit,
     modifier: Modifier = Modifier
@@ -116,92 +112,82 @@ fun ArChessOverlay(
         val projection = BoardProjection.fromCorners(screenCorners, size.width.toInt(), size.height.toInt())
             ?: return@Canvas
 
-        // 1. Perspective board grid & outer frame
-        if (showGrid || isManualCalibrationMode) {
-            drawPerspectiveGrid(projection, highlightBorder = isManualCalibrationMode)
-        }
-
-        // 2. Manual calibration corner handles (a8, h8, h1, a1)
+        // 1. Subtle outer frame (full 8x8 grid only in manual calibration mode)
         if (isManualCalibrationMode) {
+            drawPerspectiveGrid(projection)
             val labels = listOf("a8", "h8", "h1", "a1")
             screenCorners.asOrderedList().forEachIndexed { idx, pt ->
                 val center = Offset(pt.x, pt.y)
-                drawCircle(Color(0xFF0EA5E9).copy(alpha = 0.28f), radius = 34f, center = center)
-                drawCircle(Color(0xFF38BDF8), radius = 14f, center = center)
+                drawCircle(Color(0xFF0EA5E9).copy(alpha = 0.28f), radius = 36f, center = center)
+                drawCircle(Color(0xFF38BDF8), radius = 15f, center = center)
                 drawCircle(Color.White, radius = 6f, center = center)
-                drawCornerLabel(labels[idx], center.x, center.y - 26f)
+                drawCornerLabel(labels[idx], center.x, center.y - 28f)
             }
             return@Canvas
+        } else {
+            drawBoardOuterBorder(screenCorners)
         }
 
-        // 3. Secondary alternative move (subtle cyan flat-to-low arc)
-        val secondary = analysis?.secondaryMove
-        if (showSecondaryMove && secondary != null) {
-            draw3DMoveArc(
-                projection = projection,
-                move = secondary.move,
-                primaryColor = Color(0xFF38BDF8).copy(alpha = 0.65f),
-                glowColor = Color(0xFF0284C7).copy(alpha = 0.30f),
-                peakHeight = 0.85f,
-                strokeWidth = 7f,
-                pulsePhase = null,
-                drawHalos = false
-            )
-        }
+        // 2. Primary Stockfish recommended move
+        val best = analysis?.bestMove ?: return@Canvas
+        val accentColor = if (best.mateIn != null) Color(0xFFF59E0B) else Color(0xFF22C55E)
 
-        // 4. Primary Stockfish recommended move (3D elevated emerald/gold arc + cast shadow + halos)
-        val best = analysis?.bestMove
-        if (best != null) {
-            val accentColor = when {
-                best.mateIn != null -> Color(0xFFF59E0B) // Amber gold for forced mate
-                analysis.isCapture -> Color(0xFF10B981)  // Bright emerald for capture
-                else -> Color(0xFF22C55E)                // Vibrant green
-            }
-            draw3DMoveArc(
-                projection = projection,
-                move = best.move,
-                primaryColor = accentColor,
-                glowColor = accentColor.copy(alpha = 0.35f),
-                peakHeight = 1.65f,
-                strokeWidth = 13f,
-                pulsePhase = pulsePhase,
-                drawHalos = true
-            )
+        draw3DMoveArc(
+            projection = projection,
+            move = best.move,
+            primaryColor = accentColor,
+            glowColor = accentColor.copy(alpha = 0.32f),
+            peakHeight = 1.6f,
+            strokeWidth = 13f,
+            pulsePhase = pulsePhase
+        )
 
-            // Floating tactical badge above target square
-            val (tx, ty) = projection.squareCenterBoard(best.move.to)
-            val badgeAnchor = projection.project3D(tx, ty, 1.35f)
-            val evalStr = best.formatEval(analysis.sideToMove)
-            val badgeText = buildString {
-                append(best.move.uci.uppercase())
-                append("  ")
-                append(evalStr)
-                if (analysis.isCheck) append(" +")
-            }
-            drawFloatingBadge(badgeText, badgeAnchor.x, badgeAnchor.y, accentColor)
+        val (tx, ty) = projection.squareCenterBoard(best.move.to)
+        val badgeAnchor = projection.project3D(tx, ty, 1.35f)
+        val badgeText = buildString {
+            append(best.move.readableArrow)
+            if (best.mateIn != null) append("  MAT")
+            else if (analysis.isCheck) append("  +")
         }
+        drawFloatingBadge(badgeText, badgeAnchor.x, badgeAnchor.y, accentColor)
     }
 }
 
-private fun DrawScope.drawPerspectiveGrid(projection: BoardProjection, highlightBorder: Boolean) {
-    val lineColor = if (highlightBorder) Color(0xFF38BDF8).copy(alpha = 0.65f) else Color.White.copy(alpha = 0.22f)
+private fun DrawScope.drawBoardOuterBorder(corners: BoardCorners) {
+    val pts = corners.asOrderedList()
+    val path = Path().apply {
+        moveTo(pts[0].x, pts[0].y)
+        lineTo(pts[1].x, pts[1].y)
+        lineTo(pts[2].x, pts[2].y)
+        lineTo(pts[3].x, pts[3].y)
+        close()
+    }
+    drawPath(
+        path = path,
+        color = Color.White.copy(alpha = 0.35f),
+        style = Stroke(width = 2.5f, join = StrokeJoin.Round)
+    )
+}
+
+private fun DrawScope.drawPerspectiveGrid(projection: BoardProjection) {
+    val lineColor = Color(0xFF38BDF8).copy(alpha = 0.65f)
     for (i in 0..8) {
         val vStart = projection.projectFlat(i.toFloat(), 0f)
         val vEnd = projection.projectFlat(i.toFloat(), 8f)
         drawLine(
-            color = if (i == 0 || i == 8) lineColor.copy(alpha = if (highlightBorder) 0.9f else 0.45f) else lineColor,
+            color = if (i == 0 || i == 8) Color(0xFF38BDF8) else lineColor,
             start = Offset(vStart.x, vStart.y),
             end = Offset(vEnd.x, vEnd.y),
-            strokeWidth = if (i == 0 || i == 8) 3f else 1.2f
+            strokeWidth = if (i == 0 || i == 8) 3.5f else 1.4f
         )
 
         val hStart = projection.projectFlat(0f, i.toFloat())
         val hEnd = projection.projectFlat(8f, i.toFloat())
         drawLine(
-            color = if (i == 0 || i == 8) lineColor.copy(alpha = if (highlightBorder) 0.9f else 0.45f) else lineColor,
+            color = if (i == 0 || i == 8) Color(0xFF38BDF8) else lineColor,
             start = Offset(hStart.x, hStart.y),
             end = Offset(hEnd.x, hEnd.y),
-            strokeWidth = if (i == 0 || i == 8) 3f else 1.2f
+            strokeWidth = if (i == 0 || i == 8) 3.5f else 1.4f
         )
     }
 }
@@ -216,7 +202,7 @@ private fun DrawScope.drawSquareHalo(projection: BoardProjection, square: Square
         close()
     }
     drawPath(path, color = color.copy(alpha = 0.28f))
-    drawPath(path, color = color.copy(alpha = 0.85f), style = Stroke(width = 4f, join = StrokeJoin.Round))
+    drawPath(path, color = color.copy(alpha = 0.90f), style = Stroke(width = 4.5f, join = StrokeJoin.Round))
 }
 
 private fun DrawScope.draw3DMoveArc(
@@ -226,13 +212,10 @@ private fun DrawScope.draw3DMoveArc(
     glowColor: Color,
     peakHeight: Float,
     strokeWidth: Float,
-    pulsePhase: Float?,
-    drawHalos: Boolean
+    pulsePhase: Float
 ) {
-    if (drawHalos) {
-        drawSquareHalo(projection, move.from, Color(0xFF38BDF8))
-        drawSquareHalo(projection, move.to, primaryColor)
-    }
+    drawSquareHalo(projection, move.from, Color(0xFF38BDF8))
+    drawSquareHalo(projection, move.to, primaryColor)
 
     val (fx, fy) = projection.squareCenterBoard(move.from)
     val (tx, ty) = projection.squareCenterBoard(move.to)
@@ -251,7 +234,7 @@ private fun DrawScope.draw3DMoveArc(
         style = Stroke(width = strokeWidth * 0.9f, cap = StrokeCap.Round)
     )
 
-    // 3D Parabolic elevated arc (Z(t) = 4 * peakHeight * t * (1 - t))
+    // 3D Parabolic elevated arc
     val arcPoints = ArrayList<Offset>(steps + 1)
     for (i in 0..steps) {
         val t = i.toFloat() / steps
@@ -269,14 +252,12 @@ private fun DrawScope.draw3DMoveArc(
         }
     }
 
-    // Outer glow
     drawPath(
         path = arcPath,
         color = glowColor,
         style = Stroke(width = strokeWidth * 2.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
     )
 
-    // Core 3D arc gradient
     drawPath(
         path = arcPath,
         brush = Brush.linearGradient(
@@ -287,30 +268,22 @@ private fun DrawScope.draw3DMoveArc(
         style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
     )
 
-    // Animated directional photon pulse traveling along the 3D arc
-    if (pulsePhase != null) {
-        val bx = fx + (tx - fx) * pulsePhase
-        val by = fy + (ty - fy) * pulsePhase
-        val bz = 4f * peakHeight * pulsePhase * (1f - pulsePhase)
-        val pulsePt = projection.project3D(bx, by, bz)
-        drawCircle(Color.White.copy(alpha = 0.45f), radius = strokeWidth * 1.4f, center = Offset(pulsePt.x, pulsePt.y))
-        drawCircle(Color.White, radius = strokeWidth * 0.65f, center = Offset(pulsePt.x, pulsePt.y))
-    }
+    // Animated directional pulse
+    val bx = fx + (tx - fx) * pulsePhase
+    val by = fy + (ty - fy) * pulsePhase
+    val bz = 4f * peakHeight * pulsePhase * (1f - pulsePhase)
+    val pulsePt = projection.project3D(bx, by, bz)
+    drawCircle(Color.White.copy(alpha = 0.45f), radius = strokeWidth * 1.4f, center = Offset(pulsePt.x, pulsePt.y))
+    drawCircle(Color.White, radius = strokeWidth * 0.65f, center = Offset(pulsePt.x, pulsePt.y))
 
-    // 3D Arrowhead aligned with the final tangent of the arc
+    // Arrowhead
     val tip = arcPoints.last()
     val prev = arcPoints[max(0, arcPoints.size - 3)]
     val angle = atan2(tip.y - prev.y, tip.x - prev.x)
     val headLen = strokeWidth * 2.6f
     val headSpread = 0.52f
-    val left = Offset(
-        tip.x - headLen * cos(angle - headSpread),
-        tip.y - headLen * sin(angle - headSpread)
-    )
-    val right = Offset(
-        tip.x - headLen * cos(angle + headSpread),
-        tip.y - headLen * sin(angle + headSpread)
-    )
+    val left = Offset(tip.x - headLen * cos(angle - headSpread), tip.y - headLen * sin(angle - headSpread))
+    val right = Offset(tip.x - headLen * cos(angle + headSpread), tip.y - headLen * sin(angle + headSpread))
     val headPath = Path().apply {
         moveTo(tip.x, tip.y)
         lineTo(left.x, left.y)
@@ -318,27 +291,29 @@ private fun DrawScope.draw3DMoveArc(
         close()
     }
     drawPath(headPath, color = primaryColor)
-    drawPath(headPath, color = Color.White.copy(alpha = 0.8f), style = Stroke(width = 2.5f))
+    drawPath(headPath, color = Color.White.copy(alpha = 0.85f), style = Stroke(width = 2.5f))
 }
 
 private fun DrawScope.drawFloatingBadge(text: String, x: Float, y: Float, accent: Color) {
     val paintText = android.graphics.Paint().apply {
         color = android.graphics.Color.WHITE
-        textSize = 34f
+        textSize = 36f
         isFakeBoldText = true
         isAntiAlias = true
         textAlign = android.graphics.Paint.Align.CENTER
     }
     val textWidth = paintText.measureText(text)
-    val padH = 22f
+    val padH = 24f
     val padV = 14f
-    val rectLeft = x - textWidth * 0.5f - padH
-    val rectRight = x + textWidth * 0.5f + padH
-    val rectTop = y - 34f - padV
-    val rectBottom = y + padV
+    val rect = android.graphics.RectF(
+        x - textWidth * 0.5f - padH,
+        y - 36f - padV,
+        x + textWidth * 0.5f + padH,
+        y + padV
+    )
 
     val bgPaint = android.graphics.Paint().apply {
-        color = android.graphics.Color.argb(215, 15, 23, 42)
+        color = android.graphics.Color.argb(225, 15, 23, 42)
         isAntiAlias = true
     }
     val borderPaint = android.graphics.Paint().apply {
@@ -352,16 +327,15 @@ private fun DrawScope.drawFloatingBadge(text: String, x: Float, y: Float, accent
         isAntiAlias = true
     }
 
-    val rect = android.graphics.RectF(rectLeft, rectTop, rectRight, rectBottom)
-    drawContext.canvas.nativeCanvas.drawRoundRect(rect, 18f, 18f, bgPaint)
-    drawContext.canvas.nativeCanvas.drawRoundRect(rect, 18f, 18f, borderPaint)
+    drawContext.canvas.nativeCanvas.drawRoundRect(rect, 20f, 20f, bgPaint)
+    drawContext.canvas.nativeCanvas.drawRoundRect(rect, 20f, 20f, borderPaint)
     drawContext.canvas.nativeCanvas.drawText(text, x, y - 4f, paintText)
 }
 
 private fun DrawScope.drawCornerLabel(text: String, x: Float, y: Float) {
     val paintText = android.graphics.Paint().apply {
         color = android.graphics.Color.WHITE
-        textSize = 32f
+        textSize = 34f
         isFakeBoldText = true
         isAntiAlias = true
         textAlign = android.graphics.Paint.Align.CENTER
@@ -370,9 +344,6 @@ private fun DrawScope.drawCornerLabel(text: String, x: Float, y: Float) {
     drawContext.canvas.nativeCanvas.drawText(text, x, y, paintText)
 }
 
-/**
- * Maps between upright CameraX ImageAnalysis pixel coordinates and PreviewView FILL_CENTER screen coordinates.
- */
 private class PreviewCoordinateMapper(
     private val imgW: Int,
     private val imgH: Int,

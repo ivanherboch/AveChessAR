@@ -68,22 +68,21 @@ class ProcessUciTransport(private val binaryPath: String, private val workDir: F
 
 /**
  * Offline Stockfish 17 UCI driver.
- * Extracts NNUE networks from app assets on first run, initializes UCI options (MultiPV=2),
- * and evaluates valid FEN positions asynchronously without blocking the camera/AR thread.
+ * Supports fast search interruption via [requestStop] so switching White <-> Black is instant.
  */
 class StockfishUciEngine(
     private val transport: UciTransport = NativeStockfishTransport()
 ) {
     private val mutex = Mutex()
+    @Volatile
     private var initialized = false
+    @Volatile
+    private var searching = false
 
     companion object {
         const val BIG_NET = "nn-1111cefa1111.nnue"
         const val SMALL_NET = "nn-37f18f62d772.nnue"
 
-        /**
-         * Ensures Stockfish NNUE files are extracted from assets/stockfish/ into internal storage.
-         */
         fun extractNnueFiles(context: Context): Pair<File, File> {
             val dir = File(context.filesDir, "stockfish").apply { mkdirs() }
             val big = extractAssetIfMissing(context, "stockfish/$BIG_NET", File(dir, BIG_NET))
@@ -134,6 +133,13 @@ class StockfishUciEngine(
         }
     }
 
+    /** Immediately interrupts any active Stockfish search so a new turn/position starts right away. */
+    fun requestStop() {
+        if (initialized && searching) {
+            runCatching { transport.sendCommand("stop") }
+        }
+    }
+
     suspend fun analyzePosition(
         board: BoardState,
         moveTimeMs: Int = 350
@@ -143,50 +149,58 @@ class StockfishUciEngine(
 
         mutex.withLock {
             if (!initialized) return@withLock null
-            transport.sendCommand("position fen $fen")
-            transport.sendCommand("go movetime $moveTimeMs")
+            searching = true
+            try {
+                transport.sendCommand("position fen $fen")
+                transport.sendCommand("go movetime $moveTimeMs")
 
-            val pvMap = mutableMapOf<Int, ScoredMove>()
-            var bestMoveUci: String? = null
+                val pvMap = mutableMapOf<Int, ScoredMove>()
+                var bestMoveUci: String? = null
 
-            while (true) {
-                val line = transport.readLine() ?: break
-                if (line.startsWith("info ")) {
-                    parseInfoLine(line)?.let { (pvIdx, scored) ->
-                        pvMap[pvIdx] = scored
+                while (true) {
+                    val line = transport.readLine() ?: break
+                    if (line.startsWith("info ")) {
+                        parseInfoLine(line)?.let { (pvIdx, scored) ->
+                            pvMap[pvIdx] = scored
+                        }
+                    } else if (line.startsWith("bestmove ")) {
+                        val tokens = line.split(" ")
+                        if (tokens.size >= 2 && tokens[1] != "(none)") {
+                            bestMoveUci = tokens[1]
+                        }
+                        break
                     }
-                } else if (line.startsWith("bestmove ")) {
-                    val tokens = line.split(" ")
-                    if (tokens.size >= 2 && tokens[1] != "(none)") {
-                        bestMoveUci = tokens[1]
-                    }
-                    break
                 }
+
+                val bestScored = pvMap[1] ?: bestMoveUci?.let { ChessMove.fromUci(it)?.let { m -> ScoredMove(m) } }
+                val secondary = pvMap[2]?.takeIf { it.move != bestScored?.move }
+
+                val movingPiece = bestScored?.let { board[it.move.from] }
+                val isCapture = bestScored?.let { board[it.move.to] != null } ?: false
+                val isCheck = bestScored?.let {
+                    val after = ChessRules.applyMove(board, it.move)
+                    ChessRules.isInCheck(after, board.sideToMove.opposite())
+                } ?: false
+
+                EngineAnalysis(
+                    fen = fen,
+                    sideToMove = board.sideToMove,
+                    bestMove = bestScored,
+                    secondaryMove = secondary,
+                    movingPiece = movingPiece,
+                    isCapture = isCapture,
+                    isCheck = isCheck
+                )
+            } finally {
+                searching = false
             }
-
-            val bestScored = pvMap[1] ?: bestMoveUci?.let { ChessMove.fromUci(it)?.let { m -> ScoredMove(m) } }
-            val secondary = pvMap[2]?.takeIf { it.move != bestScored?.move }
-
-            val isCapture = bestScored?.let { board[it.move.to] != null } ?: false
-            val isCheck = bestScored?.let {
-                val after = ChessRules.applyMove(board, it.move)
-                ChessRules.isInCheck(after, board.sideToMove.opposite())
-            } ?: false
-
-            EngineAnalysis(
-                fen = fen,
-                sideToMove = board.sideToMove,
-                bestMove = bestScored,
-                secondaryMove = secondary,
-                isCapture = isCapture,
-                isCheck = isCheck
-            )
         }
     }
 
     fun close() {
         runCatching { transport.stop() }
         initialized = false
+        searching = false
     }
 
     private fun waitForToken(expected: String): Boolean {

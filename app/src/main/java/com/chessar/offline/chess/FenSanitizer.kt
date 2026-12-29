@@ -24,7 +24,8 @@ data class SanitizedBoardResult(
  * 2. Enforces at most 1 White King and 1 Black King (reclassifies duplicate lower-confidence kings
  *    to their 2nd best candidate, defaulting to Queen).
  * 3. Recovers a missing King from the highest-scoring King candidate on the board.
- * 4. Disambiguates side-to-move automatically if one King is currently in check.
+ * 4. Respects the user's explicit side-to-move when [allowAutoTurnSwitch] is false; if the
+ *    opponent's King is in check, reports a clear warning instead of silently reverting the toggle.
  */
 object FenSanitizer {
 
@@ -32,7 +33,8 @@ object FenSanitizer {
         squareCandidates: List<List<SquareCandidate>>, // 64 squares
         preferredSideToMove: PieceColor,
         manualOverrides: Map<Int, Piece?> = emptyMap(),
-        minConfidence: Float = 0.25f
+        minConfidence: Float = 0.25f,
+        allowAutoTurnSwitch: Boolean = false
     ): SanitizedBoardResult {
         require(squareCandidates.size == 64) { "Expected 64 squares" }
         val warnings = mutableListOf<String>()
@@ -64,7 +66,7 @@ object FenSanitizer {
             enforceSingleKing(color, squares, confidences, squareCandidates, manualOverrides, warnings)
         }
 
-        // 3. Build candidate BoardState and check legality / forced turn
+        // 3. Build candidate BoardState and check legality / check consistency
         val castling = ChessRules.inferCastlingRights(squares)
         var board = BoardState(
             squares = squares,
@@ -77,27 +79,35 @@ object FenSanitizer {
         var autoCorrectedTurn = false
 
         if (whiteInCheck && !blackInCheck && preferredSideToMove == PieceColor.BLACK) {
-            board = board.copy(sideToMove = PieceColor.WHITE)
-            autoCorrectedTurn = true
-            warnings.add("Roi blanc en échec : trait basculé aux Blancs")
+            if (allowAutoTurnSwitch) {
+                board = board.copy(sideToMove = PieceColor.WHITE)
+                autoCorrectedTurn = true
+                warnings.add("Roi blanc en échec : trait aux Blancs")
+            } else {
+                warnings.add("Roi blanc en échec — passez aux Blancs ou vérifiez le plateau")
+            }
         } else if (blackInCheck && !whiteInCheck && preferredSideToMove == PieceColor.WHITE) {
-            board = board.copy(sideToMove = PieceColor.BLACK)
-            autoCorrectedTurn = true
-            warnings.add("Roi noir en échec : trait basculé aux Noirs")
+            if (allowAutoTurnSwitch) {
+                board = board.copy(sideToMove = PieceColor.BLACK)
+                autoCorrectedTurn = true
+                warnings.add("Roi noir en échec : trait aux Noirs")
+            } else {
+                warnings.add("Roi noir en échec — passez aux Noirs ou vérifiez le plateau")
+            }
         } else if (whiteInCheck && blackInCheck) {
-            warnings.add("Les deux rois semblent en échec — vérifiez le mini-échiquier")
+            warnings.add("Position incohérente — vérifiez le plateau")
         }
 
         val valid = ChessRules.isPositionValidForEngine(board)
         if (!valid) {
             val wKing = ChessRules.findKing(board, PieceColor.WHITE)
             val bKing = ChessRules.findKing(board, PieceColor.BLACK)
-            if (wKing == null) warnings.add("Roi blanc non détecté")
-            if (bKing == null) warnings.add("Roi noir non détecté")
+            if (wKing == null) warnings.add("Roi blanc non visible")
+            if (bKing == null) warnings.add("Roi noir non visible")
             if (wKing != null && bKing != null &&
                 abs(wKing.file - bKing.file) <= 1 && abs(wKing.rank - bKing.rank) <= 1
             ) {
-                warnings.add("Rois adjacents détectés — ajustez la caméra ou le mini-échiquier")
+                warnings.add("Rois côte à côte — ajustez la caméra")
             }
         }
 
@@ -122,7 +132,6 @@ object FenSanitizer {
         }
 
         if (kingIndices.size > 1) {
-            // Keep manual override or highest-confidence king; demote others
             val keeper = kingIndices.maxByOrNull { idx ->
                 val bonus = if (manualOverrides.containsKey(idx)) 10f else 0f
                 bonus + confidences[idx]
@@ -136,9 +145,7 @@ object FenSanitizer {
                 }?.piece ?: Piece(color, PieceType.QUEEN)
                 squares[idx] = fallback
             }
-            warnings.add("Double roi ${if (color == PieceColor.WHITE) "blanc" else "noir"} corrigé automatiquement")
         } else if (kingIndices.isEmpty()) {
-            // Try to recover a King from secondary candidates on occupied squares (e.g. King misclassified as Queen)
             var bestIdx = -1
             var bestScore = 0.08f
             for (idx in 0 until 64) {

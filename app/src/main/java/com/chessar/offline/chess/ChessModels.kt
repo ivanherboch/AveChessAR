@@ -1,5 +1,7 @@
 package com.chessar.offline.chess
 
+import kotlin.math.abs
+
 enum class PieceColor(val fenChar: Char) {
     WHITE('w'),
     BLACK('b');
@@ -86,6 +88,9 @@ data class ChessMove(
             append(to.algebraic)
             if (promotion != null) append(promotion.fenUpper.lowercaseChar())
         }
+
+    val readableArrow: String
+        get() = "${from.algebraic.uppercase()} → ${to.algebraic.uppercase()}"
 
     companion object {
         fun fromUci(uci: String): ChessMove? {
@@ -196,6 +201,7 @@ data class ScoredMove(
     val depth: Int = 0,
     val pv: List<String> = emptyList()
 ) {
+    /** Compact evaluation string from White's standard perspective (+1.8, -2.4, M2, -M3). */
     fun formatEval(sideToMove: PieceColor): String {
         val sign = if (sideToMove == PieceColor.WHITE) 1 else -1
         if (mateIn != null) {
@@ -207,14 +213,28 @@ data class ScoredMove(
         return if (cp >= 0) String.format("+%.1f", pawns) else String.format("%.1f", pawns)
     }
 
-    /** Normalized White advantage in [0f, 1f] for the vertical evaluation bar. */
+    /** Plain French evaluation label easy to understand for any player (White or Black). */
+    fun formatFrenchAdvantage(sideToMove: PieceColor): String {
+        val sign = if (sideToMove == PieceColor.WHITE) 1 else -1
+        if (mateIn != null) {
+            val moves = abs(mateIn)
+            val winningSide = if (mateIn * sign > 0) "Blancs" else "Noirs"
+            return "Mat en $moves ($winningSide)"
+        }
+        val whiteCp = (centipawns ?: 0) * sign
+        if (abs(whiteCp) < 35) return "Égalité"
+        val pawns = abs(whiteCp) / 100.0
+        val leader = if (whiteCp > 0) "Blancs" else "Noirs"
+        return String.format("%s +%.1f", leader, pawns)
+    }
+
+    /** Normalized White advantage in [0f, 1f] for evaluation bar. */
     fun whiteAdvantageRatio(sideToMove: PieceColor): Float {
         val sign = if (sideToMove == PieceColor.WHITE) 1 else -1
         if (mateIn != null) {
             return if (mateIn * sign > 0) 0.98f else 0.02f
         }
         val cp = ((centipawns ?: 0) * sign).toFloat()
-        // Smooth sigmoid-like mapping: +-500 cp maps near 0.9 / 0.1
         val normalized = 1f / (1f + kotlin.math.exp(-cp / 250f))
         return normalized.coerceIn(0.03f, 0.97f)
     }
@@ -225,6 +245,7 @@ data class EngineAnalysis(
     val sideToMove: PieceColor,
     val bestMove: ScoredMove?,
     val secondaryMove: ScoredMove? = null,
+    val movingPiece: Piece? = null,
     val isCapture: Boolean = false,
     val isCheck: Boolean = false
 )

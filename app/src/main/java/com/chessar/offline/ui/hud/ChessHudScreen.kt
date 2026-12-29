@@ -6,7 +6,9 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,7 +17,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,17 +27,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CropFree
-import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.RotateRight
-import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -47,7 +50,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,10 +61,15 @@ import com.chessar.offline.ui.ar.ArChessOverlay
 import com.chessar.offline.vision.ChessArController
 import java.util.concurrent.Executors
 
+/**
+ * Minimal, self-explanatory AR Chess HUD:
+ * - Top: One clean recommendation card (e.g. "♛ D1 → H5 • Blancs +1.8") or a short plain French status.
+ * - Center: Unobstructed live camera + 3D AR move arrow.
+ * - Bottom: 3 labeled helper buttons (Plateau, Pivoter, Coins) + large unmistakable White / Black turn switcher.
+ */
 @Composable
 fun ChessHudScreen(controller: ChessArController) {
     val state by controller.uiState.collectAsState()
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
 
@@ -71,7 +78,7 @@ fun ChessHudScreen(controller: ChessArController) {
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        // 1. Live CameraX Preview + Frame Analysis
+        // 1. Live CameraX Preview
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -97,7 +104,6 @@ fun ChessHudScreen(controller: ChessArController) {
                                 controller.processCameraFrame(proxy)
                             }
                         }
-
                     try {
                         cameraProvider.unbindAll()
                         cameraProvider.bindToLifecycle(
@@ -114,207 +120,245 @@ fun ChessHudScreen(controller: ChessArController) {
             }
         )
 
-        // 2. 60 FPS Augmented Reality 3D Overlay
+        // 2. 3D AR Overlay
         ArChessOverlay(
             corners = state.boardCorners,
             frameWidth = state.frameWidth,
             frameHeight = state.frameHeight,
             analysis = state.analysis,
-            showGrid = state.showGridOverlay,
-            showSecondaryMove = state.showSecondaryMove,
             isManualCalibrationMode = state.isManualCalibrationMode,
             onManualCornerDrag = controller::updateManualCorner
         )
 
-        // 3. Vertical Stockfish Evaluation Bar (left edge)
-        val whiteRatio by animateFloatAsState(
-            targetValue = state.analysis?.bestMove?.whiteAdvantageRatio(state.sideToMove) ?: 0.5f,
-            label = "evalBar"
-        )
-        Box(
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .padding(start = 10.dp)
-                .width(14.dp)
-                .height(220.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(7.dp))
-                .background(Color(0xFF1E293B))
-        ) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .fillMaxHeight(whiteRatio)
-                    .background(Color(0xFFF8FAFC))
-            )
-        }
-
-        // 4. Top Status & Best Move Banner
-        Column(
+        // 3. Top Recommendation / Status Pill
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = Color(0xD90F172A),
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .safeDrawingPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color(0xCC0F172A),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            val analysis = state.analysis
+            val best = analysis?.bestMove
+            if (best != null && !state.isManualCalibrationMode && !state.handDetected) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            state.handDetected -> Color(0xFFF59E0B)
-                                            state.isBoardValid -> Color(0xFF22C55E)
-                                            else -> Color(0xFF38BDF8)
-                                        }
-                                    )
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "100 % HORS-LIGNE • STOCKFISH 17",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val pieceGlyph = analysis.movingPiece?.unicodeSymbol
+                            ?: if (state.sideToMove == PieceColor.WHITE) "♔" else "♚"
                         Text(
-                            text = state.statusMessage,
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1
+                            text = pieceGlyph,
+                            fontSize = 26.sp,
+                            color = Color.White
                         )
-                    }
-
-                    val best = state.analysis?.bestMove
-                    if (best != null) {
-                        Column(horizontalAlignment = Alignment.End) {
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
                             Text(
-                                text = best.move.uci.uppercase(),
-                                color = Color(0xFF22C55E),
-                                fontSize = 18.sp,
+                                text = best.move.readableArrow,
+                                color = Color(0xFF4ADE80),
+                                fontSize = 22.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                             Text(
-                                text = "${best.formatEval(state.sideToMove)} (p.${best.depth})",
+                                text = best.formatFrenchAdvantage(analysis.sideToMove),
                                 color = Color(0xFFCBD5E1),
-                                fontSize = 11.sp
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+
+                    // Tactical tag if relevant
+                    val tag = when {
+                        best.mateIn != null -> "MAT"
+                        analysis.isCheck -> "ÉCHEC"
+                        analysis.isCapture -> "PRISE"
+                        else -> null
+                    }
+                    if (tag != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (tag == "MAT") Color(0xFFF59E0B) else Color(0xFF22C55E).copy(alpha = 0.25f)
+                                )
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = tag,
+                                color = if (tag == "MAT") Color(0xFF0F172A) else Color(0xFF4ADE80),
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.sp
                             )
                         }
                     }
                 }
+            } else {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    state.handDetected -> Color(0xFFF59E0B)
+                                    state.isBoardValid -> Color(0xFF22C55E)
+                                    else -> Color(0xFF38BDF8)
+                                }
+                            )
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = state.statusMessage,
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
 
-        // 5. Bottom Controls + Interactive 2D Mini-Board
+        // 4. Bottom Dock: Optional Mini-Board Drawer + 3 Labeled Tools + Turn Switcher
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .safeDrawingPadding()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Bottom
+            // Optional 2D Mini-Board drawer (hidden by default to keep camera clean)
+            AnimatedVisibility(
+                visible = state.showMiniBoard && !state.isManualCalibrationMode,
+                enter = fadeIn(),
+                exit = fadeOut()
             ) {
-                // Interactive 2D Mini-Board for visual verification & 1-tap fixes
-                MiniBoardOverlay(
-                    board = state.detectedBoard,
-                    bestMove = state.analysis?.bestMove?.move,
-                    onEditSquare = controller::setManualSquarePiece
-                )
-
-                // Quick AR & orientation toolbar
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = Color(0xCC0F172A)
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xE60F172A),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(
-                        modifier = Modifier.padding(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            HudIconButton(
-                                icon = Icons.Default.RotateRight,
-                                contentDesc = "Pivoter 90°",
-                                active = false,
-                                onClick = controller::rotateBoardClockwise
+                        MiniBoardOverlay(
+                            board = state.detectedBoard,
+                            bestMove = state.analysis?.bestMove?.move,
+                            onEditSquare = controller::setManualSquarePiece
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Touchez une case pour corriger une pièce.",
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 12.sp
                             )
-                            HudIconButton(
-                                icon = Icons.Default.SwapVert,
-                                contentDesc = "Inverser 180°",
-                                active = false,
-                                onClick = controller::flipBoard180
-                            )
-                            HudIconButton(
-                                icon = Icons.Default.CropFree,
-                                contentDesc = "Calibration 4 coins",
-                                active = state.isManualCalibrationMode,
-                                onClick = controller::toggleManualCalibration
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            HudIconButton(
+                            LabeledActionPill(
                                 icon = if (state.isPositionLocked) Icons.Default.Lock else Icons.Default.LockOpen,
-                                contentDesc = "Verrouiller position",
+                                label = if (state.isPositionLocked) "Position figée" else "Figer la position",
                                 active = state.isPositionLocked,
+                                modifier = Modifier.fillMaxWidth(),
                                 onClick = controller::toggleLockPosition
                             )
-                            HudIconButton(
-                                icon = Icons.Default.GridOn,
-                                contentDesc = "Grille AR",
-                                active = state.showGridOverlay,
-                                onClick = controller::toggleGridOverlay
-                            )
-                            HudIconButton(
-                                icon = Icons.Default.Refresh,
-                                contentDesc = "Réinitialiser corrections",
-                                active = state.manualOverrides.isNotEmpty(),
-                                onClick = controller::clearManualOverrides
-                            )
+                            if (state.manualOverrides.isNotEmpty()) {
+                                TextButton(
+                                    onClick = controller::clearManualOverrides,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Effacer corrections", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // Side-to-move segmented pill (instant switch for mid-game boards)
+            // Calibration confirm button OR compact 3-button labeled bar
+            if (state.isManualCalibrationMode) {
+                Button(
+                    onClick = controller::toggleManualCalibration,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Icon(Icons.Default.Check, contentDescription = null, tint = Color(0xFF052E16))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Valider les 4 coins",
+                        color = Color(0xFF052E16),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LabeledActionPill(
+                        icon = Icons.Default.GridView,
+                        label = "Plateau",
+                        active = state.showMiniBoard,
+                        modifier = Modifier.weight(1f),
+                        onClick = controller::toggleMiniBoard
+                    )
+                    LabeledActionPill(
+                        icon = Icons.AutoMirrored.Filled.RotateRight,
+                        label = "Pivoter",
+                        active = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = controller::rotateBoardClockwise
+                    )
+                    LabeledActionPill(
+                        icon = Icons.Default.CropFree,
+                        label = "Coins",
+                        active = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = controller::toggleManualCalibration
+                    )
+                }
+            }
+
+            // Large, unmistakable Turn Switcher (White vs Black)
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = Color(0xDD0F172A),
-                modifier = Modifier.fillMaxWidth()
+                color = Color(0xE60F172A),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(16.dp))
             ) {
                 Row(
-                    modifier = Modifier.padding(4.dp),
+                    modifier = Modifier.padding(5.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    TurnButton(
-                        label = "♔ Trait aux Blancs",
+                    TurnToggleButton(
+                        label = "♔  Blancs jouent",
                         selected = state.sideToMove == PieceColor.WHITE,
+                        selectedBg = Color(0xFFF8FAFC),
+                        selectedFg = Color(0xFF0F172A),
                         modifier = Modifier.weight(1f),
                         onClick = { controller.setSideToMove(PieceColor.WHITE) }
                     )
-                    TurnButton(
-                        label = "♚ Trait aux Noirs",
+                    TurnToggleButton(
+                        label = "♚  Noirs jouent",
                         selected = state.sideToMove == PieceColor.BLACK,
+                        selectedBg = Color(0xFFF59E0B),
+                        selectedFg = Color(0xFF0F172A),
                         modifier = Modifier.weight(1f),
                         onClick = { controller.setSideToMove(PieceColor.BLACK) }
                     )
@@ -325,45 +369,48 @@ fun ChessHudScreen(controller: ChessArController) {
 }
 
 @Composable
-private fun TurnButton(
+private fun LabeledActionPill(
+    icon: ImageVector,
     label: String,
-    selected: Boolean,
+    active: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val bg = if (selected) Color(0xFF22C55E) else Color.Transparent
-    val fg = if (selected) Color(0xFF052E16) else Color(0xFFCBD5E1)
+    val bg = if (active) Color(0xFF0EA5E9) else Color(0xCC0F172A)
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(text = label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun TurnToggleButton(
+    label: String,
+    selected: Boolean,
+    selectedBg: Color,
+    selectedFg: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val bg = if (selected) selectedBg else Color.Transparent
+    val fg = if (selected) selectedFg else Color(0xFF94A3B8)
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
+            .padding(vertical = 12.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(text = label, color = fg, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-    }
-}
-
-@Composable
-private fun HudIconButton(
-    icon: ImageVector,
-    contentDesc: String,
-    active: Boolean,
-    onClick: () -> Unit
-) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier
-            .size(40.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (active) Color(0xFF0EA5E9) else Color.White.copy(alpha = 0.08f))
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDesc,
-            tint = Color.White,
-            modifier = Modifier.size(20.dp)
-        )
+        Text(text = label, color = fg, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
     }
 }
