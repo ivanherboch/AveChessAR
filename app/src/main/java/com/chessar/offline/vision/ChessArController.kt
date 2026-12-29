@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import androidx.camera.core.ImageProxy
 import com.chessar.offline.chess.BoardState
+import com.chessar.offline.chess.ChessMove
 import com.chessar.offline.chess.ChessRules
 import com.chessar.offline.chess.EngineAnalysis
 import com.chessar.offline.chess.FenSanitizer
@@ -40,6 +41,9 @@ data class ChessArUiState(
     val isManualCalibrationMode: Boolean = false,
     val showMiniBoard: Boolean = false,
     val handDetected: Boolean = false,
+    val isSimulatedBoard: Boolean = false,
+    val simulatedBoard: BoardState = BoardState.startingPosition(),
+    val lastSimulatedMove: ChessMove? = null,
     val detectedBoard: BoardState? = null,
     val isBoardValid: Boolean = false,
     val warnings: List<String> = emptyList(),
@@ -49,7 +53,11 @@ data class ChessArUiState(
 )
 
 /**
- * Coordinates the 100% offline real-time pipeline with race-free White/Black turn switching.
+ * Coordinates the 100% offline real-time pipeline:
+ * - FP16 YOLO11s-pose + OpenCV empty-board detector + 60 FPS Lucas-Kanade optical flow
+ * - FP16 YOLO11m pieces + CLAHE lighting normalization + top-2 class voting
+ * - Automatic empty-board 3D AR virtual pieces simulation (for fun!)
+ * - Race-free White <-> Black turn switching + Stockfish 17 native NDK
  */
 class ChessArController(private val context: Context) {
 
@@ -70,6 +78,7 @@ class ChessArController(private val context: Context) {
     private var analysisJob: Job? = null
     private var lastValidBoard: BoardState? = null
     private var pendingPlayedMoveUci: String? = null
+    private var emptyBoardStreak = 0
 
     fun initialize() {
         scope.launch(Dispatchers.IO) {
@@ -125,7 +134,7 @@ class ChessArController(private val context: Context) {
 
             val grayMat = tracker.bitmapToGrayMat(bitmap)
 
-            // 1. Track board corners (AI keyframes + 60 FPS Lucas-Kanade optical flow)
+            // 1. Track board corners (FP16 YOLO11-pose + OpenCV empty-board fallback + 60 FPS optical flow)
             var poseResult: PoseDetectionResult? = null
             if (startState.isManualCalibrationMode) {
                 poseResult = startState.boardCorners?.let { PoseDetectionResult(it, 1f, fromOpticalFlow = false) }
@@ -133,7 +142,7 @@ class ChessArController(private val context: Context) {
             } else {
                 val shouldRunPoseAi = startState.boardCorners == null || (nowMs - lastPoseAiMs >= 450L)
                 if (shouldRunPoseAi) {
-                    poseResult = tracker.detectCornersWithAi(bitmap, nowSec)
+                    poseResult = tracker.detectCornersWithAi(bitmap, grayMat, nowSec)
                     if (poseResult != null) {
                         lastPoseAiMs = nowMs
                         tracker.updatePrevGray(grayMat)
@@ -173,8 +182,28 @@ class ChessArController(private val context: Context) {
                             statusMessage = "Main détectée…"
                         )
                     }
+                } else if (rec.isBoardEmpty && latestState.manualOverrides.isEmpty()) {
+                    // Empty physical chessboard -> activate fun 3D AR virtual pieces mode!
+                    emptyBoardStreak++
+                    if (emptyBoardStreak >= 2 && versionBeforeRec == turnVersion.get()) {
+                        val fresh = _uiState.value
+                        val simBoard = fresh.simulatedBoard.copy(sideToMove = fresh.sideToMove)
+                        _uiState.update {
+                            it.copy(
+                                handDetected = false,
+                                isSimulatedBoard = true,
+                                simulatedBoard = simBoard,
+                                detectedBoard = simBoard,
+                                isBoardValid = true,
+                                warnings = emptyList(),
+                                statusMessage = "Échiquier vide — Pièces AR simulées"
+                            )
+                        }
+                        triggerStockfishAnalysis(simBoard, versionBeforeRec)
+                    }
                 } else {
-                    // Always read the freshest sideToMove so a tap during inference is NEVER overwritten
+                    // Real pieces detected -> return to real-board recognition
+                    emptyBoardStreak = 0
                     val freshState = _uiState.value
                     val activeSide = freshState.sideToMove
 
@@ -188,9 +217,8 @@ class ChessArController(private val context: Context) {
                     var finalBoard = sanitized.board
                     var nextSide = activeSide
 
-                    // Auto-flip turn only if the same legal physical move is confirmed on 2 consecutive frames
                     val prevValid = lastValidBoard
-                    if (sanitized.isValid && prevValid != null &&
+                    if (!freshState.isSimulatedBoard && sanitized.isValid && prevValid != null &&
                         prevValid.sideToMove == activeSide &&
                         prevValid.squares != finalBoard.squares &&
                         versionBeforeRec == turnVersion.get()
@@ -221,11 +249,11 @@ class ChessArController(private val context: Context) {
                         else -> "Filmez tout l'échiquier"
                     }
 
-                    // Only commit sideToMove change if user didn't tap the turn switcher concurrently
                     if (versionBeforeRec == turnVersion.get()) {
                         _uiState.update {
                             it.copy(
                                 handDetected = false,
+                                isSimulatedBoard = false,
                                 detectedBoard = finalBoard,
                                 isBoardValid = isValidNow,
                                 sideToMove = nextSide,
@@ -249,6 +277,54 @@ class ChessArController(private val context: Context) {
         }
     }
 
+    /** Plays Stockfish's recommended move on the virtual AR board and computes the next reply. */
+    fun playSimulatedBestMove() {
+        val current = _uiState.value
+        val move = current.analysis?.bestMove?.move ?: return
+        if (!current.isSimulatedBoard) return
+
+        val newVersion = turnVersion.incrementAndGet()
+        lastAnalyzedFen = null
+        analysisJob?.cancel()
+        stockfish.requestStop()
+
+        val nextBoard = ChessRules.applyMove(current.simulatedBoard, move)
+        _uiState.update {
+            it.copy(
+                simulatedBoard = nextBoard,
+                detectedBoard = nextBoard,
+                sideToMove = nextBoard.sideToMove,
+                lastSimulatedMove = move,
+                analysis = null,
+                isAnalyzing = true,
+                statusMessage = "Coup ${move.readableArrow} joué en AR !"
+            )
+        }
+        triggerStockfishAnalysis(nextBoard, newVersion)
+    }
+
+    /** Resets the virtual AR game back to the standard starting position. */
+    fun resetSimulatedBoard() {
+        val newVersion = turnVersion.incrementAndGet()
+        lastAnalyzedFen = null
+        analysisJob?.cancel()
+        stockfish.requestStop()
+
+        val start = BoardState.startingPosition()
+        _uiState.update {
+            it.copy(
+                simulatedBoard = start,
+                detectedBoard = start,
+                sideToMove = PieceColor.WHITE,
+                lastSimulatedMove = null,
+                analysis = null,
+                isAnalyzing = true,
+                statusMessage = "Nouvelle partie AR simulée"
+            )
+        }
+        triggerStockfishAnalysis(start, newVersion)
+    }
+
     fun setSideToMove(color: PieceColor) {
         val newVersion = turnVersion.incrementAndGet()
         pendingPlayedMoveUci = null
@@ -260,7 +336,8 @@ class ChessArController(private val context: Context) {
         var boardToAnalyze: BoardState? = null
 
         _uiState.update { current ->
-            val updatedBoard = current.detectedBoard?.copy(sideToMove = color)
+            val baseBoard = if (current.isSimulatedBoard) current.simulatedBoard else current.detectedBoard
+            val updatedBoard = baseBoard?.copy(sideToMove = color)
             val validForNewSide = updatedBoard != null && ChessRules.isPositionValidForEngine(updatedBoard)
             if (validForNewSide) {
                 boardToAnalyze = updatedBoard
@@ -276,6 +353,7 @@ class ChessArController(private val context: Context) {
             }
             current.copy(
                 sideToMove = color,
+                simulatedBoard = if (current.isSimulatedBoard && updatedBoard != null) updatedBoard else current.simulatedBoard,
                 detectedBoard = updatedBoard,
                 isBoardValid = validForNewSide,
                 analysis = null,
@@ -286,7 +364,7 @@ class ChessArController(private val context: Context) {
 
         val validBoard = boardToAnalyze
         if (validBoard != null) {
-            lastValidBoard = validBoard
+            if (!_uiState.value.isSimulatedBoard) lastValidBoard = validBoard
             triggerStockfishAnalysis(validBoard, newVersion)
         }
     }
@@ -359,6 +437,7 @@ class ChessArController(private val context: Context) {
             val valid = ChessRules.isPositionValidForEngine(edited)
             current.copy(
                 manualOverrides = overrides,
+                isSimulatedBoard = false,
                 detectedBoard = edited,
                 isBoardValid = valid
             )
@@ -374,6 +453,7 @@ class ChessArController(private val context: Context) {
     fun clearManualOverrides() {
         pieceRecognizer?.resetTemporalVotes()
         lastAnalyzedFen = null
+        emptyBoardStreak = 0
         _uiState.update { it.copy(manualOverrides = emptyMap(), analysis = null) }
     }
 
@@ -386,7 +466,6 @@ class ChessArController(private val context: Context) {
         analysisJob = scope.launch {
             _uiState.update { it.copy(isAnalyzing = true) }
             val result = stockfish.analyzePosition(board, moveTimeMs = 350)
-            // Guard against stale results if the user switched White <-> Black while Stockfish was running
             if (expectedTurnVersion != turnVersion.get()) return@launch
             val sideLabel = if (board.sideToMove == PieceColor.WHITE) "Blancs" else "Noirs"
             if (result != null && result.sideToMove == _uiState.value.sideToMove) {
@@ -394,7 +473,11 @@ class ChessArController(private val context: Context) {
                     it.copy(
                         analysis = result,
                         isAnalyzing = false,
-                        statusMessage = "Coup conseillé pour les $sideLabel"
+                        statusMessage = if (it.isSimulatedBoard) {
+                            "Échiquier vide — Pièces AR simulées"
+                        } else {
+                            "Coup conseillé pour les $sideLabel"
+                        }
                     )
                 }
             } else {

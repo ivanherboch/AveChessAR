@@ -162,4 +162,21 @@ class ChessArPipelineTest {
             engine.close()
         }
     }
+
+    @Test
+    fun yoloDecoderPreservesRunnerUpClassForKingQueenRecovery() {
+        // 17 rows: 4 box coords + 13 classes (0=Hand, 1..12 pieces), 2 anchors
+        val output = Array(17) { FloatArray(2) }
+        // Anchor 0: cx=320, cy=320, bw=60, bh=80; top-1 = wQ (cls 11, 0.58), top-2 = wK (cls 8, 0.41)
+        output[0][0] = 320f; output[1][0] = 320f; output[2][0] = 60f; output[3][0] = 80f
+        output[4 + 11][0] = 0.58f
+        output[4 + 8][0] = 0.41f
+
+        val dets = com.chessar.offline.vision.decodeYoloDetections(output, confThreshold = 0.28f)
+        assertEquals(1, dets.size)
+        assertEquals(11, dets[0].classId)
+        assertEquals(0.58f, dets[0].confidence, 1e-4f)
+        assertEquals(8, dets[0].secondClassId)
+        assertEquals(0.41f, dets[0].secondConfidence, 1e-4f)
+    }
 }

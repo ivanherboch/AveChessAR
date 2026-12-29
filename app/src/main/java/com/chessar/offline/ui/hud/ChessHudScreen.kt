@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -62,10 +63,7 @@ import com.chessar.offline.vision.ChessArController
 import java.util.concurrent.Executors
 
 /**
- * Minimal, self-explanatory AR Chess HUD:
- * - Top: One clean recommendation card (e.g. "♛ D1 → H5 • Blancs +1.8") or a short plain French status.
- * - Center: Unobstructed live camera + 3D AR move arrow.
- * - Bottom: 3 labeled helper buttons (Plateau, Pivoter, Coins) + large unmistakable White / Black turn switcher.
+ * Minimal, self-explanatory AR Chess HUD with automatic Empty-Board Virtual AR Simulation mode.
  */
 @Composable
 fun ChessHudScreen(controller: ChessArController) {
@@ -120,113 +118,133 @@ fun ChessHudScreen(controller: ChessArController) {
             }
         )
 
-        // 2. 3D AR Overlay
+        // 2. 3D AR Overlay (real move arrow + virtual 3D pieces when board is empty)
         ArChessOverlay(
             corners = state.boardCorners,
             frameWidth = state.frameWidth,
             frameHeight = state.frameHeight,
             analysis = state.analysis,
+            isSimulatedBoard = state.isSimulatedBoard,
+            simulatedBoard = state.simulatedBoard,
             isManualCalibrationMode = state.isManualCalibrationMode,
             onManualCornerDrag = controller::updateManualCorner
         )
 
         // 3. Top Recommendation / Status Pill
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = Color(0xD90F172A),
+        Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .safeDrawingPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            val analysis = state.analysis
-            val best = analysis?.bestMove
-            if (best != null && !state.isManualCalibrationMode && !state.handDetected) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        val pieceGlyph = analysis.movingPiece?.unicodeSymbol
-                            ?: if (state.sideToMove == PieceColor.WHITE) "♔" else "♚"
-                        Text(
-                            text = pieceGlyph,
-                            fontSize = 26.sp,
-                            color = Color.White
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = best.move.readableArrow,
-                                color = Color(0xFF4ADE80),
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                            Text(
-                                text = best.formatFrenchAdvantage(analysis.sideToMove),
-                                color = Color(0xFFCBD5E1),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
-                            )
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = Color(0xD90F172A),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                val analysis = state.analysis
+                val best = analysis?.bestMove
+                if (best != null && !state.isManualCalibrationMode && !state.handDetected) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            val pieceGlyph = analysis.movingPiece?.unicodeSymbol
+                                ?: if (state.sideToMove == PieceColor.WHITE) "♔" else "♚"
+                            Text(text = pieceGlyph, fontSize = 26.sp, color = Color.White)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = best.move.readableArrow,
+                                    color = Color(0xFF4ADE80),
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                                Text(
+                                    text = best.formatFrenchAdvantage(analysis.sideToMove),
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+
+                        val tag = when {
+                            best.mateIn != null -> "MAT"
+                            analysis.isCheck -> "ÉCHEC"
+                            analysis.isCapture -> "PRISE"
+                            else -> null
+                        }
+                        if (tag != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (tag == "MAT") Color(0xFFF59E0B) else Color(0xFF22C55E).copy(alpha = 0.25f)
+                                    )
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = tag,
+                                    color = if (tag == "MAT") Color(0xFF0F172A) else Color(0xFF4ADE80),
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
                     }
-
-                    // Tactical tag if relevant
-                    val tag = when {
-                        best.mateIn != null -> "MAT"
-                        analysis.isCheck -> "ÉCHEC"
-                        analysis.isCapture -> "PRISE"
-                        else -> null
-                    }
-                    if (tag != null) {
+                } else {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
+                                .size(10.dp)
+                                .clip(CircleShape)
                                 .background(
-                                    if (tag == "MAT") Color(0xFFF59E0B) else Color(0xFF22C55E).copy(alpha = 0.25f)
+                                    when {
+                                        state.handDetected -> Color(0xFFF59E0B)
+                                        state.isSimulatedBoard -> Color(0xFF38BDF8)
+                                        state.isBoardValid -> Color(0xFF22C55E)
+                                        else -> Color(0xFF38BDF8)
+                                    }
                                 )
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = tag,
-                                color = if (tag == "MAT") Color(0xFF0F172A) else Color(0xFF4ADE80),
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 12.sp
-                            )
-                        }
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = state.statusMessage,
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
-            } else {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            }
+
+            // Subtle badge shown only when fun virtual AR pieces mode is active on an empty board
+            if (state.isSimulatedBoard && !state.isManualCalibrationMode) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xD90284C7)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when {
-                                    state.handDetected -> Color(0xFFF59E0B)
-                                    state.isBoardValid -> Color(0xFF22C55E)
-                                    else -> Color(0xFF38BDF8)
-                                }
-                            )
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = state.statusMessage,
+                        text = "✨ Échiquier vide — Pièces AR simulées",
                         color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
                     )
                 }
             }
         }
 
-        // 4. Bottom Dock: Optional Mini-Board Drawer + 3 Labeled Tools + Turn Switcher
+        // 4. Bottom Dock
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -236,7 +254,42 @@ fun ChessHudScreen(controller: ChessArController) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Optional 2D Mini-Board drawer (hidden by default to keep camera clean)
+            // Interactive controls for Empty-Board Virtual AR Simulation
+            AnimatedVisibility(
+                visible = state.isSimulatedBoard && !state.isManualCalibrationMode,
+                enter = fadeIn(),
+                exit = fadeOut()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = controller::playSimulatedBestMove,
+                        enabled = state.analysis?.bestMove != null,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).height(44.dp)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color(0xFF052E16))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Jouer le coup AR",
+                            color = Color(0xFF052E16),
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 14.sp
+                        )
+                    }
+                    LabeledActionPill(
+                        icon = Icons.Default.Refresh,
+                        label = "Reset",
+                        active = false,
+                        onClick = controller::resetSimulatedBoard
+                    )
+                }
+            }
+
+            // Optional 2D Mini-Board drawer
             AnimatedVisibility(
                 visible = state.showMiniBoard && !state.isManualCalibrationMode,
                 enter = fadeIn(),

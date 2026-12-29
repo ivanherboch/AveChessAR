@@ -12,6 +12,12 @@ import com.chessar.offline.chess.Piece
 import com.chessar.offline.chess.PieceColor
 import com.chessar.offline.chess.PieceType
 import com.chessar.offline.chess.SquareCandidate
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.MatOfDouble
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 import java.nio.FloatBuffer
 import kotlin.math.max
 import kotlin.math.min
@@ -22,20 +28,25 @@ data class RawPieceDetection(
     val x1: Float,
     val y1: Float,
     val x2: Float,
-    val y2: Float
+    val y2: Float,
+    val secondClassId: Int = -1,
+    val secondConfidence: Float = 0f
 )
 
 data class PieceRecognitionFrame(
     val squareCandidates: List<List<SquareCandidate>>, // 64 squares (rank * 8 + file)
     val handDetected: Boolean,
-    val totalPiecesDetected: Int
+    val totalPiecesDetected: Int,
+    val isBoardEmpty: Boolean
 )
 
 /**
- * Recognizes the 12 physical 3D chess piece classes + Hand occlusion using YOLO11m (chess_pieces.onnx).
- * - Perspective-warps the board quad into a canonical 640x640 top-down image.
- * - Uses 3D base-anchored square projection to prevent tall pieces (King/Queen) from bleeding into adjacent ranks.
- * - Aggregates detections over a temporal voting window for flicker-free FEN reconstruction.
+ * High-accuracy 3D chess piece recognizer using FP16 YOLO11m (chess_pieces.onnx):
+ * - Adaptive CLAHE lighting normalization on dim / low-contrast warped boards.
+ * - Top-2 class preservation per detection so FenSanitizer has real runner-up probabilities
+ *   (crucial for recovering Kings misclassified as Queens or resolving duplicate Kings).
+ * - Piece-height-aware 3D base anchoring (taller pieces anchor lower inside their box).
+ * - Exponential temporal voting + clean empty-board detection for virtual AR mode.
  */
 class PieceRecognizer(
     context: Context,
@@ -54,7 +65,7 @@ class PieceRecognizer(
         const val BOARD_SIZE = 640
         const val CLASS_HAND = 0
 
-        // Exact class mapping verified from surawut/yolo11m_pieces.pt:
+        // Exact class mapping from surawut/yolo11m_pieces.pt:
         // {0: 'Hand', 1: 'bB', 2: 'bK', 3: 'bN', 4: 'bP', 5: 'bQ', 6: 'bR',
         //  7: 'wB', 8: 'wK', 9: 'wN', 10: 'wP', 11: 'wQ', 12: 'wR'}
         val PIECE_CLASSES: Array<Piece> = arrayOf(
@@ -76,8 +87,9 @@ class PieceRecognizer(
     init {
         val modelBytes = context.assets.open(MODEL_ASSET).use { it.readBytes() }
         val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(2)
+            setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            runCatching { addXnnpack(emptyMap()) }
         }
         session = ortEnv.createSession(modelBytes, opts)
         inputName = session.inputNames.first()
@@ -88,9 +100,6 @@ class PieceRecognizer(
         stableFrameCount = 0
     }
 
-    /**
-     * Warps [frameBitmap] using [corners] (a8, h8, h1, a1) into a 640x640 top-down board and runs inference.
-     */
     fun recognize(frameBitmap: Bitmap, corners: BoardCorners): PieceRecognitionFrame {
         val warped = warpBoardToTopDown(frameBitmap, corners)
         val detections = runInferenceOnWarped(warped)
@@ -101,12 +110,13 @@ class PieceRecognizer(
             return PieceRecognitionFrame(
                 squareCandidates = buildCandidatesFromVotes(),
                 handDetected = true,
-                totalPiecesDetected = detections.count { it.classId != CLASS_HAND }
+                totalPiecesDetected = detections.count { it.classId != CLASS_HAND },
+                isBoardEmpty = false
             )
         }
 
         // Decay previous temporal votes and accumulate current frame
-        val decay = if (stableFrameCount == 0) 0f else 0.55f
+        val decay = if (stableFrameCount == 0) 0f else 0.50f
         val weight = 1f - decay
         for (sq in 0 until 64) {
             for (c in 0 until 12) temporalVotes[sq][c] *= decay
@@ -114,29 +124,44 @@ class PieceRecognizer(
 
         val cellSize = BOARD_SIZE / 8f
         var pieceCount = 0
+        var strongPieceCount = 0
+
         for (det in detections) {
             if (det.classId !in 1..12) continue
             pieceCount++
-            // 3D base anchor: horizontal center, slightly below vertical center (58% down from top)
-            // so tall pieces leaning backward in perspective stay mapped to their true base square.
+            if (det.confidence >= 0.45f) strongPieceCount++
+
+            val piece = PIECE_CLASSES[det.classId - 1]
+            // Piece-height-aware 3D base anchor: tall pieces (King/Queen/Bishop) anchor lower
+            val verticalRatio = when (piece.type) {
+                PieceType.KING, PieceType.QUEEN, PieceType.BISHOP -> 0.62f
+                PieceType.ROOK, PieceType.KNIGHT -> 0.58f
+                PieceType.PAWN -> 0.54f
+            }
+
             val anchorX = (det.x1 + det.x2) * 0.5f
-            val anchorY = det.y1 + (det.y2 - det.y1) * 0.58f
+            val anchorY = det.y1 + (det.y2 - det.y1) * verticalRatio
             val file = (anchorX / cellSize).toInt().coerceIn(0, 7)
             val topRow = (anchorY / cellSize).toInt().coerceIn(0, 7)
             val rank = 7 - topRow
             val sqIdx = rank * 8 + file
-            val pieceClsIdx = det.classId - 1
-            temporalVotes[sqIdx][pieceClsIdx] = max(
-                temporalVotes[sqIdx][pieceClsIdx],
-                temporalVotes[sqIdx][pieceClsIdx] + det.confidence * weight
-            )
+
+            val primaryIdx = det.classId - 1
+            temporalVotes[sqIdx][primaryIdx] = min(1f, temporalVotes[sqIdx][primaryIdx] + det.confidence * weight)
+
+            // Also record runner-up class probability so FenSanitizer can resolve King/Queen ambiguity
+            if (det.secondClassId in 1..12 && det.secondConfidence >= 0.12f) {
+                val secIdx = det.secondClassId - 1
+                temporalVotes[sqIdx][secIdx] = min(1f, temporalVotes[sqIdx][secIdx] + det.secondConfidence * weight * 0.85f)
+            }
         }
         stableFrameCount++
 
         return PieceRecognitionFrame(
             squareCandidates = buildCandidatesFromVotes(),
             handDetected = false,
-            totalPiecesDetected = pieceCount
+            totalPiecesDetected = pieceCount,
+            isBoardEmpty = (strongPieceCount == 0 && pieceCount <= 1)
         )
     }
 
@@ -145,7 +170,7 @@ class PieceRecognizer(
             val votes = temporalVotes[sqIdx]
             val list = ArrayList<SquareCandidate>(3)
             for (c in 0 until 12) {
-                if (votes[c] >= 0.12f) {
+                if (votes[c] >= 0.10f) {
                     list.add(SquareCandidate(PIECE_CLASSES[c], votes[c].coerceAtMost(1f)))
                 }
             }
@@ -176,18 +201,32 @@ class PieceRecognizer(
         return dst
     }
 
+    /**
+     * Converts the 640x640 warped board to an NCHW float tensor, applying adaptive CLAHE
+     * lighting normalization automatically if the scene is dim or low-contrast.
+     */
     private fun runInferenceOnWarped(warped: Bitmap): List<RawPieceDetection> {
         val pixels = IntArray(BOARD_SIZE * BOARD_SIZE)
         warped.getPixels(pixels, 0, BOARD_SIZE, 0, 0, BOARD_SIZE, BOARD_SIZE)
 
+        val rgbBytes = ByteArray(BOARD_SIZE * BOARD_SIZE * 3)
+        var j = 0
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            rgbBytes[j++] = ((px shr 16) and 0xFF).toByte()
+            rgbBytes[j++] = ((px shr 8) and 0xFF).toByte()
+            rgbBytes[j++] = (px and 0xFF).toByte()
+        }
+
+        val enhancedRgb = enhanceLightingIfNeeded(rgbBytes)
         val planeSize = BOARD_SIZE * BOARD_SIZE
         val floatBuf = FloatBuffer.allocate(3 * planeSize)
         val arr = floatBuf.array()
+        var idx = 0
         for (i in 0 until planeSize) {
-            val px = pixels[i]
-            arr[i] = ((px shr 16) and 0xFF) / 255f
-            arr[planeSize + i] = ((px shr 8) and 0xFF) / 255f
-            arr[2 * planeSize + i] = (px and 0xFF) / 255f
+            arr[i] = (enhancedRgb[idx++].toInt() and 0xFF) / 255f
+            arr[planeSize + i] = (enhancedRgb[idx++].toInt() and 0xFF) / 255f
+            arr[2 * planeSize + i] = (enhancedRgb[idx++].toInt() and 0xFF) / 255f
         }
 
         val output = OnnxTensor.createTensor(
@@ -201,7 +240,50 @@ class PieceRecognizer(
             }
         }
 
-        return decodeYoloDetections(output, confThreshold = 0.30f, iouThreshold = 0.45f)
+        return decodeYoloDetections(output, confThreshold = 0.28f, iouThreshold = 0.45f)
+    }
+
+    private fun enhanceLightingIfNeeded(rgbBytes: ByteArray): ByteArray {
+        return try {
+            val rgbMat = Mat(BOARD_SIZE, BOARD_SIZE, CvType.CV_8UC3)
+            rgbMat.put(0, 0, rgbBytes)
+            val lab = Mat()
+            Imgproc.cvtColor(rgbMat, lab, Imgproc.COLOR_RGB2Lab)
+            val channels = ArrayList<Mat>(3)
+            Core.split(lab, channels)
+            val lChan = channels[0]
+
+            val mean = MatOfDouble()
+            val std = MatOfDouble()
+            Core.meanStdDev(lChan, mean, std)
+            val meanL = mean.toArray().firstOrNull() ?: 128.0
+            val stdL = std.toArray().firstOrNull() ?: 60.0
+            mean.release(); std.release()
+
+            val result = if (meanL < 95.0 || stdL < 42.0) {
+                val clahe = Imgproc.createCLAHE(1.6, Size(8.0, 8.0))
+                val lEq = Mat()
+                clahe.apply(lChan, lEq)
+                channels[0].release()
+                channels[0] = lEq
+                Core.merge(channels, lab)
+                val outRgb = Mat()
+                Imgproc.cvtColor(lab, outRgb, Imgproc.COLOR_Lab2RGB)
+                val outBytes = ByteArray(rgbBytes.size)
+                outRgb.get(0, 0, outBytes)
+                outRgb.release()
+                outBytes
+            } else {
+                rgbBytes
+            }
+
+            channels.forEach { it.release() }
+            lab.release()
+            rgbMat.release()
+            result
+        } catch (_: Exception) {
+            rgbBytes
+        }
     }
 
     override fun close() {
@@ -210,11 +292,11 @@ class PieceRecognizer(
 }
 
 /**
- * Pure-Kotlin YOLOv8/YOLO11 detection decoder + class-agnostic NMS (unit-testable on JVM).
+ * Pure-Kotlin YOLOv8/YOLO11 detection decoder preserving Top-2 class probabilities + class-agnostic NMS.
  */
 fun decodeYoloDetections(
     output: Array<FloatArray>,
-    confThreshold: Float = 0.30f,
+    confThreshold: Float = 0.28f,
     iouThreshold: Float = 0.45f
 ): List<RawPieceDetection> {
     if (output.size < 5) return emptyList()
@@ -225,11 +307,19 @@ fun decodeYoloDetections(
     for (i in 0 until numAnchors) {
         var bestCls = -1
         var bestScore = confThreshold
+        var secCls = -1
+        var secScore = 0f
+
         for (c in 0 until numClasses) {
             val s = output[4 + c][i]
             if (s > bestScore) {
+                secCls = bestCls
+                secScore = bestScore
                 bestScore = s
                 bestCls = c
+            } else if (s > secScore && c != bestCls) {
+                secScore = s
+                secCls = c
             }
         }
         if (bestCls >= 0) {
@@ -244,7 +334,9 @@ fun decodeYoloDetections(
                     x1 = cx - bw * 0.5f,
                     y1 = cy - bh * 0.5f,
                     x2 = cx + bw * 0.5f,
-                    y2 = cy + bh * 0.5f
+                    y2 = cy + bh * 0.5f,
+                    secondClassId = secCls,
+                    secondConfidence = secScore
                 )
             )
         }
@@ -255,7 +347,6 @@ fun decodeYoloDetections(
     for (cand in candidates) {
         var suppressed = false
         for (k in kept) {
-            // Allow Hand box to overlap pieces, suppress overlapping piece boxes
             if ((cand.classId == PieceRecognizer.CLASS_HAND) != (k.classId == PieceRecognizer.CLASS_HAND)) continue
             if (computeIoU(cand, k) > iouThreshold) {
                 suppressed = true
