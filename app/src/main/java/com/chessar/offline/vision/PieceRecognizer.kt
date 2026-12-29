@@ -89,7 +89,6 @@ class PieceRecognizer(
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            runCatching { addXnnpack(emptyMap()) }
         }
         session = ortEnv.createSession(modelBytes, opts)
         inputName = session.inputNames.first()

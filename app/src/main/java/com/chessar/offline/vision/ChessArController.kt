@@ -50,15 +50,19 @@ data class ChessArUiState(
     val manualOverrides: Map<Int, Piece?> = emptyMap(),
     val analysis: EngineAnalysis? = null,
     val isAnalyzing: Boolean = false,
-    val detectedHeads: List<DetectedHead> = emptyList()
+    val detectedHeads: List<DetectedHead> = emptyList(),
+    val useFrontCamera: Boolean = false,
+    val photoFeedback: String? = null,
+    val photoFlashCounter: Int = 0
 )
 
 /**
  * Coordinates the 100% offline real-time pipeline with decoupled async workers:
  * - Fast path (every camera frame, 30-60 FPS): OpenCV Lucas-Kanade optical flow for BOTH board & all human heads.
- * - Head AI worker (parallel coroutine, ~20 Hz): YOLO11n-pose FP16 for 360-degree head tracking (front/profile/back).
+ * - Head AI worker (parallel coroutine, ~20 Hz): Hybrid ML Kit Face + YOLO11n-pose FP32 for 360-degree head tracking.
  * - Chess AI worker (parallel coroutine, ~3-4 Hz): FP16 YOLO11-pose board + YOLO11m pieces + empty-board AR simulation.
  * - Stockfish 17 native NDK worker: race-free White <-> Black move computation.
+ * - Instant AR Photo Capture with red hats saved directly to the Gallery.
  */
 class ChessArController(private val context: Context) {
 
@@ -75,6 +79,7 @@ class ChessArController(private val context: Context) {
     private val frameBusy = AtomicBoolean(false)
     private val headAiBusy = AtomicBoolean(false)
     private val chessAiBusy = AtomicBoolean(false)
+    private val photoCaptureRequested = AtomicBoolean(false)
     private val turnVersion = AtomicLong(0L)
 
     @Volatile private var lastPoseAiMs = 0L
@@ -136,7 +141,8 @@ class ChessArController(private val context: Context) {
         }
 
         try {
-            val bitmap = imageProxyToUprightBitmap(imageProxy)
+            val isFront = _uiState.value.useFrontCamera
+            val bitmap = imageProxyToUprightBitmap(imageProxy, mirrorHorizontal = isFront)
             val nowMs = System.currentTimeMillis()
             val nowSec = nowMs / 1000.0
             val tracker = poseTracker
@@ -151,6 +157,25 @@ class ChessArController(private val context: Context) {
 
             // 1. Fast 60 FPS optical flow for ALL human heads (never blocked by chess AI!)
             val flowHeads = heads.trackHeadsWithOpticalFlow(grayMat, nowMs)
+
+            // 1b. If user tapped the Photo button, composite this exact frame + all red hats & save to Gallery!
+            if (photoCaptureRequested.compareAndSet(true, false)) {
+                val photoBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                val snapshotHeads = flowHeads.ifEmpty { _uiState.value.detectedHeads }
+                _uiState.update { it.copy(photoFlashCounter = it.photoFlashCounter + 1) }
+                scope.launch(Dispatchers.IO) {
+                    val savedName = ArPhotoCompositor.savePhotoWithHats(context, photoBmp, snapshotHeads)
+                    photoBmp.recycle()
+                    val msg = if (savedName != null) {
+                        "📸 Photo enregistrée dans la galerie !"
+                    } else {
+                        "Impossible d'enregistrer la photo"
+                    }
+                    _uiState.update { it.copy(photoFeedback = msg) }
+                    kotlinx.coroutines.delay(2400L)
+                    _uiState.update { if (it.photoFeedback == msg) it.copy(photoFeedback = null) else it }
+                }
+            }
 
             // 2. Fast 60 FPS optical flow for chessboard corners (unless in manual calibration)
             val stateSnap = _uiState.value
@@ -550,14 +575,30 @@ class ChessArController(private val context: Context) {
         }
     }
 
-    private fun imageProxyToUprightBitmap(imageProxy: ImageProxy): Bitmap {
+    fun capturePhoto() {
+        photoCaptureRequested.set(true)
+    }
+
+    fun toggleCameraLens() {
+        headDetector?.resetTracks()
+        _uiState.update {
+            it.copy(
+                useFrontCamera = !it.useFrontCamera,
+                detectedHeads = emptyList()
+            )
+        }
+    }
+
+    private fun imageProxyToUprightBitmap(imageProxy: ImageProxy, mirrorHorizontal: Boolean): Bitmap {
         val raw = imageProxy.toBitmap()
         val rotation = imageProxy.imageInfo.rotationDegrees
-        if (rotation == 0) return raw
-        val m = Matrix().apply { postRotate(rotation.toFloat()) }
-        val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+        if (rotation == 0 && !mirrorHorizontal) return raw
+        val m = Matrix()
+        if (rotation != 0) m.postRotate(rotation.toFloat())
+        if (mirrorHorizontal) m.postScale(-1f, 1f)
+        val transformed = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
         raw.recycle()
-        return rotated
+        return transformed
     }
 
     fun release() {

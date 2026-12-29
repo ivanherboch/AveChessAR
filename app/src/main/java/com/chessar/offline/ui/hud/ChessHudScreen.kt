@@ -7,6 +7,8 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -28,6 +30,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.GridView
@@ -38,19 +42,24 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,13 +72,57 @@ import com.chessar.offline.vision.ChessArController
 import java.util.concurrent.Executors
 
 /**
- * Minimal, self-explanatory AR Chess HUD with automatic Empty-Board Virtual AR Simulation mode.
+ * Minimal, self-explanatory AR Chess HUD with:
+ * - Instant AR Photo Capture button (saves photo with red AR hats straight to Gallery)
+ * - Front / Back camera switch for selfies or group shots
+ * - Empty-board 3D virtual AR pieces mode
  */
 @Composable
 fun ChessHudScreen(controller: ChessArController) {
     val state by controller.uiState.collectAsState()
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+
+    // Camera shutter flash animation
+    val flashAlpha = remember { Animatable(0f) }
+    LaunchedEffect(state.photoFlashCounter) {
+        if (state.photoFlashCounter > 0) {
+            flashAlpha.snapTo(0.85f)
+            flashAlpha.animateTo(0f, animationSpec = tween(260))
+        }
+    }
+
+    // Re-bind CameraX whenever user toggles Front / Back camera
+    LaunchedEffect(previewViewRef, state.useFrontCamera) {
+        val pv = previewViewRef ?: return@LaunchedEffect
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        providerFuture.addListener({
+            val cameraProvider = providerFuture.get()
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = pv.surfaceProvider
+            }
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also {
+                    it.setAnalyzer(cameraExecutor) { proxy ->
+                        controller.processCameraFrame(proxy)
+                    }
+                }
+            val selector = if (state.useFrontCamera) {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            } else {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            }
+            try {
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+            } catch (_: Exception) {
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
 
     DisposableEffect(Unit) {
         onDispose { cameraExecutor.shutdown() }
@@ -80,45 +133,18 @@ fun ChessHudScreen(controller: ChessArController) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                val previewView = PreviewView(ctx).apply {
+                PreviewView(ctx).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                     scaleType = PreviewView.ScaleType.FILL_CENTER
+                    previewViewRef = this
                 }
-
-                val providerFuture = ProcessCameraProvider.getInstance(ctx)
-                providerFuture.addListener({
-                    val cameraProvider = providerFuture.get()
-                    val preview = Preview.Builder().build().also {
-                        it.surfaceProvider = previewView.surfaceProvider
-                    }
-                    val analysis = ImageAnalysis.Builder()
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build()
-                        .also {
-                            it.setAnalyzer(cameraExecutor) { proxy ->
-                                controller.processCameraFrame(proxy)
-                            }
-                        }
-                    try {
-                        cameraProvider.unbindAll()
-                        cameraProvider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview,
-                            analysis
-                        )
-                    } catch (_: Exception) {
-                    }
-                }, ContextCompat.getMainExecutor(ctx))
-
-                previewView
             }
         )
 
-        // 2. 3D AR Overlay (real move arrow + virtual 3D pieces when board is empty + red hats on humans)
+        // 2. 3D AR Overlay (move arrow + virtual 3D pieces when empty + 360-degree red hats on humans)
         ArChessOverlay(
             corners = state.boardCorners,
             frameWidth = state.frameWidth,
@@ -131,7 +157,16 @@ fun ChessHudScreen(controller: ChessArController) {
             onManualCornerDrag = controller::updateManualCorner
         )
 
-        // 3. Top Recommendation / Status Pill
+        // White shutter flash overlay
+        if (flashAlpha.value > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White.copy(alpha = flashAlpha.value))
+            )
+        }
+
+        // 3. Top Recommendation / Status Pill + Camera Switcher
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -141,95 +176,133 @@ fun ChessHudScreen(controller: ChessArController) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = Color(0xD90F172A),
-                modifier = Modifier.fillMaxWidth()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                val analysis = state.analysis
-                val best = analysis?.bestMove
-                if (best != null && !state.isManualCalibrationMode && !state.handDetected) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            val pieceGlyph = analysis.movingPiece?.unicodeSymbol
-                                ?: if (state.sideToMove == PieceColor.WHITE) "♔" else "♚"
-                            Text(text = pieceGlyph, fontSize = 26.sp, color = Color.White)
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    text = best.move.readableArrow,
-                                    color = Color(0xFF4ADE80),
-                                    fontSize = 22.sp,
-                                    fontWeight = FontWeight.ExtraBold
-                                )
-                                Text(
-                                    text = best.formatFrenchAdvantage(analysis.sideToMove),
-                                    color = Color(0xFFCBD5E1),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = Color(0xD90F172A),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    val analysis = state.analysis
+                    val best = analysis?.bestMove
+                    if (best != null && !state.isManualCalibrationMode && !state.handDetected && !state.useFrontCamera) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                val pieceGlyph = analysis.movingPiece?.unicodeSymbol
+                                    ?: if (state.sideToMove == PieceColor.WHITE) "♔" else "♚"
+                                Text(text = pieceGlyph, fontSize = 24.sp, color = Color.White)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = best.move.readableArrow,
+                                        color = Color(0xFF4ADE80),
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                    Text(
+                                        text = best.formatFrenchAdvantage(analysis.sideToMove),
+                                        color = Color(0xFFCBD5E1),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+
+                            val tag = when {
+                                best.mateIn != null -> "MAT"
+                                analysis.isCheck -> "ÉCHEC"
+                                analysis.isCapture -> "PRISE"
+                                else -> null
+                            }
+                            if (tag != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (tag == "MAT") Color(0xFFF59E0B) else Color(0xFF22C55E).copy(alpha = 0.25f)
+                                        )
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = tag,
+                                        color = if (tag == "MAT") Color(0xFF0F172A) else Color(0xFF4ADE80),
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 11.sp
+                                    )
+                                }
                             }
                         }
-
-                        val tag = when {
-                            best.mateIn != null -> "MAT"
-                            analysis.isCheck -> "ÉCHEC"
-                            analysis.isCapture -> "PRISE"
-                            else -> null
-                        }
-                        if (tag != null) {
+                    } else {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .size(9.dp)
+                                    .clip(CircleShape)
                                     .background(
-                                        if (tag == "MAT") Color(0xFFF59E0B) else Color(0xFF22C55E).copy(alpha = 0.25f)
+                                        when {
+                                            state.handDetected -> Color(0xFFF59E0B)
+                                            state.isBoardValid -> Color(0xFF22C55E)
+                                            else -> Color(0xFF38BDF8)
+                                        }
                                     )
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = tag,
-                                    color = if (tag == "MAT") Color(0xFF0F172A) else Color(0xFF4ADE80),
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 12.sp
-                                )
-                            }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (state.useFrontCamera) "Mode selfie — chapeaux AR" else state.statusMessage,
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
                         }
                     }
-                } else {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        state.handDetected -> Color(0xFFF59E0B)
-                                        state.isSimulatedBoard -> Color(0xFF38BDF8)
-                                        state.isBoardValid -> Color(0xFF22C55E)
-                                        else -> Color(0xFF38BDF8)
-                                    }
-                                )
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = state.statusMessage,
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold
+                }
+
+                // Front / Back Camera Switcher button
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xD90F172A),
+                    modifier = Modifier.size(46.dp)
+                ) {
+                    IconButton(onClick = controller::toggleCameraLens) {
+                        Icon(
+                            imageVector = Icons.Default.Cameraswitch,
+                            contentDescription = "Changer de caméra",
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
             }
 
-            // Subtle badge shown only when fun virtual AR pieces mode is active on an empty board
-            if (state.isSimulatedBoard && !state.isManualCalibrationMode) {
+            // Photo saved confirmation toast
+            AnimatedVisibility(visible = state.photoFeedback != null, enter = fadeIn(), exit = fadeOut()) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xE622C55E)
+                ) {
+                    Text(
+                        text = state.photoFeedback ?: "",
+                        color = Color(0xFF052E16),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
+            // Empty-board virtual pieces indicator
+            if (state.isSimulatedBoard && !state.isManualCalibrationMode && !state.useFrontCamera) {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = Color(0xD90284C7)
@@ -257,7 +330,7 @@ fun ChessHudScreen(controller: ChessArController) {
         ) {
             // Interactive controls for Empty-Board Virtual AR Simulation
             AnimatedVisibility(
-                visible = state.isSimulatedBoard && !state.isManualCalibrationMode,
+                visible = state.isSimulatedBoard && !state.isManualCalibrationMode && !state.useFrontCamera,
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
@@ -342,7 +415,7 @@ fun ChessHudScreen(controller: ChessArController) {
                 }
             }
 
-            // Calibration confirm button OR compact 3-button labeled bar
+            // Calibration confirm button OR compact action bar with Photo shutter
             if (state.isManualCalibrationMode) {
                 Button(
                     onClick = controller::toggleManualCalibration,
@@ -362,8 +435,17 @@ fun ChessHudScreen(controller: ChessArController) {
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    LabeledActionPill(
+                        icon = Icons.Default.CameraAlt,
+                        label = "Photo",
+                        active = false,
+                        accentBg = Color(0xFFDC2626),
+                        modifier = Modifier.weight(1f),
+                        onClick = controller::capturePhoto
+                    )
                     LabeledActionPill(
                         icon = Icons.Default.GridView,
                         label = "Plateau",
@@ -389,33 +471,35 @@ fun ChessHudScreen(controller: ChessArController) {
             }
 
             // Large, unmistakable Turn Switcher (White vs Black)
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = Color(0xE60F172A),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(16.dp))
-            ) {
-                Row(
-                    modifier = Modifier.padding(5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+            if (!state.useFrontCamera) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xE60F172A),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(16.dp))
                 ) {
-                    TurnToggleButton(
-                        label = "♔  Blancs jouent",
-                        selected = state.sideToMove == PieceColor.WHITE,
-                        selectedBg = Color(0xFFF8FAFC),
-                        selectedFg = Color(0xFF0F172A),
-                        modifier = Modifier.weight(1f),
-                        onClick = { controller.setSideToMove(PieceColor.WHITE) }
-                    )
-                    TurnToggleButton(
-                        label = "♚  Noirs jouent",
-                        selected = state.sideToMove == PieceColor.BLACK,
-                        selectedBg = Color(0xFFF59E0B),
-                        selectedFg = Color(0xFF0F172A),
-                        modifier = Modifier.weight(1f),
-                        onClick = { controller.setSideToMove(PieceColor.BLACK) }
-                    )
+                    Row(
+                        modifier = Modifier.padding(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TurnToggleButton(
+                            label = "♔  Blancs jouent",
+                            selected = state.sideToMove == PieceColor.WHITE,
+                            selectedBg = Color(0xFFF8FAFC),
+                            selectedFg = Color(0xFF0F172A),
+                            modifier = Modifier.weight(1f),
+                            onClick = { controller.setSideToMove(PieceColor.WHITE) }
+                        )
+                        TurnToggleButton(
+                            label = "♚  Noirs jouent",
+                            selected = state.sideToMove == PieceColor.BLACK,
+                            selectedBg = Color(0xFFF59E0B),
+                            selectedFg = Color(0xFF0F172A),
+                            modifier = Modifier.weight(1f),
+                            onClick = { controller.setSideToMove(PieceColor.BLACK) }
+                        )
+                    }
                 }
             }
         }
@@ -428,21 +512,22 @@ private fun LabeledActionPill(
     label: String,
     active: Boolean,
     modifier: Modifier = Modifier,
+    accentBg: Color? = null,
     onClick: () -> Unit
 ) {
-    val bg = if (active) Color(0xFF0EA5E9) else Color(0xCC0F172A)
+    val bg = accentBg ?: if (active) Color(0xFF0EA5E9) else Color(0xCC0F172A)
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(horizontal = 8.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
-        Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(6.dp))
-        Text(text = label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(17.dp))
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(text = label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 

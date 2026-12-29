@@ -9,6 +9,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetectorOptions
 import org.opencv.core.Mat
 import org.opencv.core.MatOfByte
 import org.opencv.core.MatOfFloat
@@ -18,6 +23,7 @@ import org.opencv.core.Size
 import org.opencv.core.TermCriteria
 import org.opencv.video.Video
 import java.nio.FloatBuffer
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -38,21 +44,28 @@ data class DetectedHead(
 data class PoseKeypoint(val x: Float, val y: Float, val vis: Float)
 
 /**
- * 360-degree offline multi-human head tracker combining:
- * 1. YOLO11n-pose FP16 ONNX (human_pose.onnx, 384x384): detects ALL humans from front, 3/4,
- *    side profile, looking down at the chessboard, and even from behind (back of head).
- * 2. 60 FPS OpenCV Lucas-Kanade optical flow per tracked head between AI keyframes so hats stay
- *    glued to moving heads with zero lag even while Chess AI is running.
- * 3. Persistent track IDs + per-head 1-Euro temporal smoothing + 550ms grace period so hats
- *    never flicker when someone turns their head quickly.
+ * Hybrid 360-degree offline multi-human head tracker combining:
+ * 1. Bundled offline ML Kit Face Detection: ultra-reliable frontal & 3/4 face boxes + exact roll angle.
+ * 2. Universal FP32 YOLO11n-pose ONNX (human_pose.onnx, 384x384): keeps tracking when the person turns
+ *    into a side profile, looks down at the board, or turns completely around (back of head).
+ * 3. 60 FPS OpenCV Lucas-Kanade optical flow per tracked head between AI keyframes + 1-Euro smoothing
+ *    + 650 ms persistence grace period so hats stay glued smoothly with zero flicker.
  */
 class HumanHeadDetector(
     context: Context,
     private val ortEnv: OrtEnvironment
 ) : AutoCloseable {
 
-    private val session: OrtSession
-    private val inputName: String
+    private val faceDetector: FaceDetector = FaceDetection.getClient(
+        FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setMinFaceSize(0.06f)
+            .enableTracking()
+            .build()
+    )
+
+    private val poseSession: OrtSession?
+    private val poseInputName: String?
 
     private val tracksLock = Any()
     private val activeTracks = mutableListOf<HeadTrack>()
@@ -62,7 +75,7 @@ class HumanHeadDetector(
     companion object {
         const val MODEL_ASSET = "models/human_pose.onnx"
         const val INPUT_SIZE = 384
-        private const val TRACK_GRACE_MS = 550L
+        private const val TRACK_GRACE_MS = 650L
     }
 
     private class HeadTrack(
@@ -70,11 +83,11 @@ class HumanHeadDetector(
         var head: DetectedHead,
         var lastAiSeenMs: Long
     ) {
-        val fx = OneEuroFilter(minCutoff = 2.2f, beta = 0.04f)
-        val fy = OneEuroFilter(minCutoff = 2.2f, beta = 0.04f)
-        val fw = OneEuroFilter(minCutoff = 1.4f, beta = 0.02f)
-        val fh = OneEuroFilter(minCutoff = 1.4f, beta = 0.02f)
-        val fr = OneEuroFilter(minCutoff = 1.6f, beta = 0.02f)
+        val fx = OneEuroFilter(minCutoff = 2.4f, beta = 0.045f)
+        val fy = OneEuroFilter(minCutoff = 2.4f, beta = 0.045f)
+        val fw = OneEuroFilter(minCutoff = 1.5f, beta = 0.02f)
+        val fh = OneEuroFilter(minCutoff = 1.5f, beta = 0.02f)
+        val fr = OneEuroFilter(minCutoff = 1.8f, beta = 0.02f)
 
         fun smoothUpdate(raw: DetectedHead, timestampSec: Double, nowMs: Long, fromAi: Boolean): DetectedHead {
             val smoothed = DetectedHead(
@@ -92,48 +105,50 @@ class HumanHeadDetector(
     }
 
     init {
-        val modelBytes = context.assets.open(MODEL_ASSET).use { it.readBytes() }
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            runCatching { addXnnpack(emptyMap()) }
+        var sess: OrtSession? = null
+        var inName: String? = null
+        try {
+            val modelBytes = context.assets.open(MODEL_ASSET).use { it.readBytes() }
+            val opts = OrtSession.SessionOptions().apply {
+                setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            }
+            sess = ortEnv.createSession(modelBytes, opts)
+            inName = sess.inputNames.first()
+        } catch (_: Exception) {
+            // ML Kit Face Detection remains active even if pose session fails to initialize
         }
-        session = ortEnv.createSession(modelBytes, opts)
-        inputName = session.inputNames.first()
+        poseSession = sess
+        poseInputName = inName
     }
 
     /**
-     * Runs YOLO11n-pose FP16 on [frameBitmap] and reconciles detections with persistent tracks.
-     * Safe to invoke on a dedicated background thread independently of chess AI!
+     * Runs BOTH ML Kit Face Detection AND YOLO11n-pose FP32, merges frontal + turned/profile/back heads,
+     * and reconciles them with persistent smoothed tracks.
      */
     fun detectAndUpdateTracks(frameBitmap: Bitmap, nowMs: Long): List<DetectedHead> {
-        val (tensor, scale, padX, padY) = preprocessLetterbox(frameBitmap)
-        val output = try {
-            tensor.use { inputTensor ->
-                session.run(mapOf(inputName to inputTensor)).use { results ->
-                    @Suppress("UNCHECKED_CAST")
-                    (results[0].value as Array<Array<FloatArray>>)[0] // [56, 3024]
-                }
-            }
-        } catch (_: Exception) {
-            return getCurrentHeads(nowMs)
-        }
+        val mlKitHeads = detectWithMlKit(frameBitmap)
+        val poseHeads = detectWithPoseOnnx(frameBitmap)
 
-        val detections = decodeHumanHeadsFromPoseOutput(
-            output = output,
-            scale = scale,
-            padX = padX,
-            padY = padY,
-            imgW = frameBitmap.width,
-            imgH = frameBitmap.height
-        )
+        // Fuse: ML Kit faces take priority for frontal precision; add non-overlapping YOLO pose heads
+        // for side profiles, looking down, and back-of-head!
+        val merged = ArrayList<DetectedHead>(mlKitHeads.size + poseHeads.size)
+        merged.addAll(mlKitHeads)
+        for (ph in poseHeads) {
+            val overlapsMlKit = mlKitHeads.any { mh ->
+                val dist = hypot((ph.centerX - mh.centerX).toDouble(), (ph.topY - mh.topY).toDouble()).toFloat()
+                dist < max(mh.width, ph.width) * 0.85f
+            }
+            if (!overlapsMlKit) {
+                merged.add(ph)
+            }
+        }
 
         val timestampSec = nowMs / 1000.0
         synchronized(tracksLock) {
             val unmatchedTracks = activeTracks.indices.toMutableSet()
-            val unmatchedDets = detections.indices.toMutableSet()
+            val unmatchedDets = merged.indices.toMutableSet()
 
-            // Greedy nearest-neighbor matching weighted by head size
             while (unmatchedTracks.isNotEmpty() && unmatchedDets.isNotEmpty()) {
                 var bestTi = -1
                 var bestDi = -1
@@ -141,9 +156,9 @@ class HumanHeadDetector(
 
                 for (ti in unmatchedTracks) {
                     val tr = activeTracks[ti].head
-                    val maxGate = max(tr.width * 1.6f, 110f)
+                    val maxGate = max(tr.width * 1.7f, 120f)
                     for (di in unmatchedDets) {
-                        val d = detections[di]
+                        val d = merged[di]
                         val dist = hypot((d.centerX - tr.centerX).toDouble(), (d.topY - tr.topY).toDouble()).toFloat()
                         if (dist < maxGate && dist < bestDist) {
                             bestDist = dist
@@ -155,31 +170,70 @@ class HumanHeadDetector(
                 if (bestTi < 0) break
 
                 val track = activeTracks[bestTi]
-                val det = detections[bestDi]
-                // Keep previous roll smoothly if side/back profile reported neutral 0°
+                val det = merged[bestDi]
                 val mergedRoll = if (abs(det.rollDegrees) < 0.01f) track.head.rollDegrees * 0.85f else det.rollDegrees
                 track.smoothUpdate(det.copy(rollDegrees = mergedRoll), timestampSec, nowMs, fromAi = true)
                 unmatchedTracks.remove(bestTi)
                 unmatchedDets.remove(bestDi)
             }
 
-            // Spawn new tracks for unmatched humans
             for (di in unmatchedDets) {
-                val det = detections[di]
+                val det = merged[di]
                 val track = HeadTrack(nextTrackId++, det, nowMs)
                 track.smoothUpdate(det, timestampSec, nowMs, fromAi = true)
                 activeTracks.add(track)
             }
 
-            // Prune stale tracks after grace period
             activeTracks.removeAll { nowMs - it.lastAiSeenMs > TRACK_GRACE_MS }
             return activeTracks.map { it.head }
         }
     }
 
+    private fun detectWithMlKit(bitmap: Bitmap): List<DetectedHead> {
+        return try {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            val faces = Tasks.await(faceDetector.process(image), 120, TimeUnit.MILLISECONDS)
+            faces.map { face ->
+                val box = face.boundingBox
+                DetectedHead(
+                    centerX = box.exactCenterX(),
+                    topY = box.top.toFloat(),
+                    width = box.width().toFloat(),
+                    height = box.height().toFloat(),
+                    rollDegrees = face.headEulerAngleZ
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun detectWithPoseOnnx(bitmap: Bitmap): List<DetectedHead> {
+        val sess = poseSession ?: return emptyList()
+        val inName = poseInputName ?: return emptyList()
+        return try {
+            val (tensor, scale, padX, padY) = preprocessLetterbox(bitmap)
+            val output = tensor.use { inputTensor ->
+                sess.run(mapOf(inName to inputTensor)).use { results ->
+                    @Suppress("UNCHECKED_CAST")
+                    (results[0].value as Array<Array<FloatArray>>)[0] // [56, 3024]
+                }
+            }
+            decodeHumanHeadsFromPoseOutput(
+                output = output,
+                scale = scale,
+                padX = padX,
+                padY = padY,
+                imgW = bitmap.width,
+                imgH = bitmap.height
+            )
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     /**
      * Ultra-fast (~3 ms) per-frame Lucas-Kanade optical flow update for all active heads.
-     * Keeps hats locked to moving people at 30-60 FPS between YOLO pose keyframes.
      */
     fun trackHeadsWithOpticalFlow(currentGray: Mat, nowMs: Long): List<DetectedHead> {
         val timestampSec = nowMs / 1000.0
@@ -193,8 +247,6 @@ class HumanHeadDetector(
 
             val imgW = currentGray.cols().toFloat()
             val imgH = currentGray.rows().toFloat()
-
-            // Sample 3x3 points inside each tracked head's upper-head/face region
             val allPts = ArrayList<Point>(activeTracks.size * 9)
             val trackRanges = ArrayList<IntRange>(activeTracks.size)
 
@@ -268,9 +320,10 @@ class HumanHeadDetector(
         }
     }
 
-    fun getCurrentHeads(nowMs: Long): List<DetectedHead> = synchronized(tracksLock) {
-        activeTracks.removeAll { nowMs - it.lastAiSeenMs > TRACK_GRACE_MS }
-        activeTracks.map { it.head }
+    fun resetTracks() = synchronized(tracksLock) {
+        activeTracks.clear()
+        prevGray?.release()
+        prevGray = null
     }
 
     private fun updatePrevGrayLocked(gray: Mat) {
@@ -323,7 +376,8 @@ class HumanHeadDetector(
             prevGray = null
             activeTracks.clear()
         }
-        runCatching { session.close() }
+        runCatching { faceDetector.close() }
+        runCatching { poseSession?.close() }
     }
 }
 
@@ -333,13 +387,9 @@ private data class RawPersonPose(
     val y1: Float,
     val x2: Float,
     val y2: Float,
-    val kpts: Array<PoseKeypoint> // 7 upper-body keypoints: nose, lEye, rEye, lEar, rEar, lShoulder, rShoulder
+    val kpts: Array<PoseKeypoint>
 )
 
-/**
- * Pure-Kotlin YOLO11n-pose decoder + NMS + 360-degree head estimator (unit-testable on JVM).
- * Works whether the human is facing the camera, in side profile, looking down, or facing away!
- */
 fun decodeHumanHeadsFromPoseOutput(
     output: Array<FloatArray>,
     scale: Float,
@@ -347,10 +397,10 @@ fun decodeHumanHeadsFromPoseOutput(
     padY: Int,
     imgW: Int,
     imgH: Int,
-    confThreshold: Float = 0.32f,
+    confThreshold: Float = 0.30f,
     iouThreshold: Float = 0.45f
 ): List<DetectedHead> {
-    if (output.size < 26) return emptyList() // 5 + 7*3 = 26 minimum
+    if (output.size < 26) return emptyList()
     val numAnchors = output[0].size
     val persons = ArrayList<RawPersonPose>(16)
 
@@ -392,10 +442,6 @@ fun decodeHumanHeadsFromPoseOutput(
     return kept.mapNotNull { extractHeadFromPose(it.x1, it.y1, it.x2, it.y2, it.kpts) }
 }
 
-/**
- * Estimates exact hat anchor (centerX, topY, width, height, rollDegrees) from COCO upper-body keypoints:
- * [0]=nose, [1]=leftEye, [2]=rightEye, [3]=leftEar, [4]=rightEar, [5]=leftShoulder, [6]=rightShoulder.
- */
 fun extractHeadFromPose(
     x1: Float,
     y1: Float,
@@ -417,11 +463,9 @@ fun extractHeadFromPose(
         hypot((lSh.x - rSh.x).toDouble(), (lSh.y - rSh.y).toDouble()).toFloat()
     } else null
 
-    // Need at least one head keypoint OR both shoulders (back-of-head) to place a hat
     val headKpts = listOfNotNull(nose, lEye, rEye, lEar, rEar)
     if (headKpts.isEmpty() && shoulderDist == null) return null
 
-    // 1. Head width (works front, profile, and back-of-head)
     val rawWidth = when {
         lEar != null && rEar != null ->
             hypot((lEar.x - rEar.x).toDouble(), (lEar.y - rEar.y).toDouble()).toFloat() * 1.18f
@@ -439,14 +483,12 @@ fun extractHeadFromPose(
     val headWidth = rawWidth.coerceIn(max(36f, boxW * 0.16f), boxW * 0.85f)
     val headHeight = headWidth * 1.18f
 
-    // 2. Horizontal center of cranium
     val centerX = when {
         lEar != null && rEar != null -> (lEar.x + rEar.x) * 0.5f
         lEye != null && rEye != null -> (lEye.x + rEye.x) * 0.5f
         (lEar != null || rEar != null) && (nose != null || lEye != null || rEye != null) -> {
             val ear = lEar ?: rEar!!
             val face = lEye ?: rEye ?: nose!!
-            // Side profile: cranium center is closer to the ear than to the nose tip
             ear.x * 0.62f + face.x * 0.38f
         }
         headKpts.isNotEmpty() -> headKpts.map { it.x }.average().toFloat()
@@ -454,7 +496,6 @@ fun extractHeadFromPose(
         else -> (x1 + x2) * 0.5f
     }
 
-    // 3. Top of forehead / hat brim anchor
     val upperHeadPts = listOfNotNull(lEye, rEye, lEar, rEar)
     val topY = when {
         upperHeadPts.isNotEmpty() -> {
@@ -462,10 +503,9 @@ fun extractHeadFromPose(
             (eyeEarY - headWidth * 0.34f).coerceIn(y1 - headWidth * 0.08f, y1 + headWidth * 0.55f)
         }
         nose != null -> (nose.y - headWidth * 0.52f).coerceIn(y1 - headWidth * 0.08f, y1 + headWidth * 0.55f)
-        else -> y1 + headWidth * 0.18f // Back of head: sit cleanly on top of the person's head bbox
+        else -> y1 + headWidth * 0.18f
     }
 
-    // 4. Head roll tilt (consistent with ArChessOverlay's rotate(-rollDegrees))
     val tiltPair: Pair<PoseKeypoint, PoseKeypoint>? = when {
         lEye != null && rEye != null -> lEye to rEye
         lEar != null && rEar != null -> lEar to rEar
