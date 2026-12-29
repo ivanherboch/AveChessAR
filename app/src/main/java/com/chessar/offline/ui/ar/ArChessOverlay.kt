@@ -507,103 +507,101 @@ private fun DrawScope.drawCornerLabel(text: String, x: Float, y: Float) {
 }
 
 private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinateMapper) {
-    val pivot = mapper.imageToScreen(Point2D(head.centerX, head.topY + head.height * 0.04f))
-    val brimW = (head.width * mapper.scale * 1.55f).coerceIn(72f, size.width * 0.9f)
-    val brimH = (brimW * 0.24f).coerceAtLeast(18f)
-    val crownW = brimW * 0.64f
-    val crownH = (head.height * mapper.scale * 0.68f).coerceIn(44f, size.height * 0.45f)
+    val pivot = mapper.imageToScreen(Point2D(head.centerX, head.topY + head.height * 0.11f))
+    val brimW = (head.width * mapper.scale * 1.38f).coerceIn(64f, size.width * 0.85f)
+    val brimH = (brimW * 0.22f).coerceAtLeast(16f)
+    val crownW = brimW * 0.66f
+    val crownH = (head.height * mapper.scale * 0.62f).coerceIn(40f, size.height * 0.42f)
 
     rotate(degrees = -head.rollDegrees, pivot = pivot) {
         val cx = pivot.x
         val by = pivot.y
 
-        // 1. Soft shadow cast on the forehead
+        // 1. Subtle forehead contact shadow tucked tightly under the front brim
         drawOval(
-            color = Color.Black.copy(alpha = 0.35f),
-            topLeft = Offset(cx - brimW * 0.48f, by - brimH * 0.15f),
-            size = Size(brimW * 0.96f, brimH * 0.85f)
+            color = Color.Black.copy(alpha = 0.32f),
+            topLeft = Offset(cx - brimW * 0.44f, by - brimH * 0.02f),
+            size = Size(brimW * 0.88f, brimH * 0.62f)
         )
 
-        // 2. Wide curved crimson brim
+        // 2. Solid opaque curved crimson brim (underside + top lip)
         drawOval(
-            brush = Brush.horizontalGradient(
-                colors = listOf(Color(0xFF991B1B), Color(0xFFEF4444), Color(0xFFDC2626), Color(0xFF7F1D1D)),
-                startX = cx - brimW * 0.5f,
-                endX = cx + brimW * 0.5f
-            ),
-            topLeft = Offset(cx - brimW * 0.5f, by - brimH * 0.52f),
+            color = Color(0xFF6B0F0F),
+            topLeft = Offset(cx - brimW * 0.5f, by - brimH * 0.42f),
             size = Size(brimW, brimH)
         )
         drawOval(
-            color = Color(0xFFFCA5A5).copy(alpha = 0.65f),
-            topLeft = Offset(cx - brimW * 0.5f, by - brimH * 0.52f),
-            size = Size(brimW, brimH),
-            style = Stroke(width = 2.5f)
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color(0xFF991B1B), Color(0xFFDC2626), Color(0xFFB91C1C), Color(0xFF7F1D1D)),
+                startX = cx - brimW * 0.5f,
+                endX = cx + brimW * 0.5f
+            ),
+            topLeft = Offset(cx - brimW * 0.5f, by - brimH * 0.50f),
+            size = Size(brimW, brimH * 0.94f)
         )
 
-        // 3. Sculpted crimson crown (classic fedora dome with soft pinch at top)
+        // 3. Solid opaque sculpted crimson crown sitting cleanly OVER the back of the brim
         val crownPath = Path().apply {
-            moveTo(cx - crownW * 0.52f, by - brimH * 0.05f)
+            moveTo(cx - crownW * 0.52f, by - brimH * 0.04f)
             cubicTo(
                 cx - crownW * 0.54f, by - crownH * 0.65f,
                 cx - crownW * 0.38f, by - crownH * 1.02f,
                 cx - crownW * 0.16f, by - crownH * 0.96f
             )
-            quadraticBezierTo(cx, by - crownH * 0.84f, cx + crownW * 0.16f, by - crownH * 0.96f)
+            quadraticTo(cx, by - crownH * 0.84f, cx + crownW * 0.16f, by - crownH * 0.96f)
             cubicTo(
                 cx + crownW * 0.38f, by - crownH * 1.02f,
                 cx + crownW * 0.54f, by - crownH * 0.65f,
-                cx + crownW * 0.52f, by - brimH * 0.05f
+                cx + crownW * 0.52f, by - brimH * 0.04f
             )
-            quadraticBezierTo(cx, by + brimH * 0.18f, cx - crownW * 0.52f, by - brimH * 0.05f)
+            quadraticTo(cx, by + brimH * 0.22f, cx - crownW * 0.52f, by - brimH * 0.04f)
             close()
         }
         drawPath(
             path = crownPath,
             brush = Brush.horizontalGradient(
-                colors = listOf(Color(0xFFB91C1C), Color(0xFFEF4444), Color(0xFFDC2626), Color(0xFF991B1B)),
+                colors = listOf(Color(0xFFB91C1C), Color(0xFFEF4444), Color(0xFFDC2626), Color(0xFF881313)),
                 startX = cx - crownW * 0.55f,
                 endX = cx + crownW * 0.55f
             )
         )
         drawPath(
             path = crownPath,
-            color = Color(0xFF7F1D1D),
+            color = Color(0xFF6B0F0F),
             style = Stroke(width = 2.5f, join = StrokeJoin.Round)
         )
 
-        // 4. Dark ribbon band + gold buckle accent
+        // 4. Solid dark ribbon band + gold buckle accent
         val bandH = (crownH * 0.18f).coerceAtLeast(8f)
-        val bandTop = by - bandH - brimH * 0.02f
+        val bandTop = by - bandH - brimH * 0.01f
         val bandPath = Path().apply {
-            moveTo(cx - crownW * 0.51f, bandTop)
-            quadraticBezierTo(cx, bandTop + bandH * 0.45f, cx + crownW * 0.51f, bandTop)
+            moveTo(cx - crownW * 0.52f, bandTop)
+            quadraticTo(cx, bandTop + bandH * 0.48f, cx + crownW * 0.52f, bandTop)
             lineTo(cx + crownW * 0.52f, bandTop + bandH)
-            quadraticBezierTo(cx, bandTop + bandH * 1.45f, cx - crownW * 0.52f, bandTop + bandH)
+            quadraticTo(cx, bandTop + bandH * 1.48f, cx - crownW * 0.52f, bandTop + bandH)
             close()
         }
-        drawPath(bandPath, color = Color(0xFF1E293B))
+        drawPath(bandPath, color = Color(0xFF0F172A))
 
-        // Gold buckle on the left of the ribbon
         val buckleW = bandH * 1.15f
         val buckleX = cx - crownW * 0.24f
-        val buckleY = bandTop + bandH * 0.18f
+        val buckleY = bandTop + bandH * 0.20f
         drawRect(
-            color = Color(0xFFF59E0B),
+            color = Color(0xFFFBBF24),
             topLeft = Offset(buckleX, buckleY),
-            size = Size(buckleW, bandH * 0.85f),
-            style = Stroke(width = 3f)
+            size = Size(buckleW, bandH * 0.82f),
+            style = Stroke(width = 3.2f)
         )
 
-        // 5. Glossy highlight on left side of crown
+        // 5. Subtle highlight on the left side of the crown
         val shinePath = Path().apply {
             moveTo(cx - crownW * 0.30f, by - crownH * 0.78f)
-            quadraticBezierTo(cx - crownW * 0.36f, by - crownH * 0.50f, cx - crownW * 0.31f, by - crownH * 0.28f)
+            quadraticTo(cx - crownW * 0.35f, by - crownH * 0.50f, cx - crownW * 0.30f, by - crownH * 0.28f)
         }
         drawPath(
             path = shinePath,
-            color = Color.White.copy(alpha = 0.28f),
-            style = Stroke(width = (crownW * 0.06f).coerceIn(3f, 8f), cap = StrokeCap.Round)
+            color = Color.White.copy(alpha = 0.24f),
+            style = Stroke(width = (crownW * 0.055f).coerceIn(3f, 8f), cap = StrokeCap.Round)
         )
     }
 }

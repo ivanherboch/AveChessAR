@@ -477,11 +477,11 @@ fun extractHeadFromPose(
             val d = hypot((ear.x - face.x).toDouble(), (ear.y - face.y).toDouble()).toFloat() * 2.05f
             if (shoulderDist != null) max(d, shoulderDist * 0.42f) else d
         }
-        shoulderDist != null -> shoulderDist * 0.46f
-        else -> boxW * 0.40f
+        shoulderDist != null -> shoulderDist * 0.41f
+        else -> boxW * 0.38f
     }
-    val headWidth = rawWidth.coerceIn(max(36f, boxW * 0.16f), boxW * 0.85f)
-    val headHeight = headWidth * 1.18f
+    val headWidth = rawWidth.coerceIn(max(36f, boxW * 0.16f), boxW * 0.78f)
+    val headHeight = headWidth * 1.15f
 
     val centerX = when {
         lEar != null && rEar != null -> (lEar.x + rEar.x) * 0.5f
@@ -500,10 +500,10 @@ fun extractHeadFromPose(
     val topY = when {
         upperHeadPts.isNotEmpty() -> {
             val eyeEarY = upperHeadPts.map { it.y }.average().toFloat()
-            (eyeEarY - headWidth * 0.34f).coerceIn(y1 - headWidth * 0.08f, y1 + headWidth * 0.55f)
+            (eyeEarY - headWidth * 0.24f).coerceIn(y1, y1 + headWidth * 0.58f)
         }
-        nose != null -> (nose.y - headWidth * 0.52f).coerceIn(y1 - headWidth * 0.08f, y1 + headWidth * 0.55f)
-        else -> y1 + headWidth * 0.18f
+        nose != null -> (nose.y - headWidth * 0.44f).coerceIn(y1, y1 + headWidth * 0.58f)
+        else -> y1 + headWidth * 0.28f
     }
 
     val tiltPair: Pair<PoseKeypoint, PoseKeypoint>? = when {
