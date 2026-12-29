@@ -1,0 +1,90 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Nom du tag de release (ex: v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK, NDK 28.2 and CMake 3.22.1
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+
+      - name: Set up Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.8"
+
+      - name: Run unit tests and assemble Debug APK
+        run: gradle --no-daemon testDebugUnitTest assembleDebug
+
+      - name: Prepare APK asset
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          APK_NAME="AveChessAR-${TAG}-debug.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          APK: ${{ steps.meta.outputs.apk }}
+        run: |
+          NOTES="## AveChessAR ${TAG}
+
+          Application Android **100 % hors-ligne** (aucune permission \`INTERNET\`, uniquement \`CAMERA\`) d'assistance aux échecs en Réalité Augmentée sur échiquier physique en cours de partie.
+
+          ### Inclus dans l'APK (\`${APK}\`)
+          - **Stockfish 17 natif (C++ NDK / JNI)** pour \`arm64-v8a\` et \`x86_64\` + réseaux NNUE officiels embarqués (\`MultiPV = 2\`).
+          - **Détection des 4 coins du plateau** : \`YOLO11s-pose\` INT8 ONNX + suivi optique pyramidal OpenCV Lucas-Kanade 60 FPS + filtre 1-Euro.
+          - **Reconnaissance des 12 pièces 3D + détection de main** : \`YOLO11m\` INT8 ONNX + ancrage 3D de base + vote temporel + assainissement FEN.
+          - **Rendu AR 3D sans ARCore** : halos de cases, flèche 3D arquée avec ombre portée, coup alternatif, barre d'évaluation, sélecteur de trait, calibration manuelle 4 coins et mini-échiquier 2D tactile.
+
+          ### Installation sur Android
+          1. Téléchargez \`${APK}\` depuis les assets ci-dessous.
+          2. Ouvrez le fichier sur votre smartphone Android (autorisez l'installation depuis des sources inconnues si demandé).
+          3. Accordez la permission Caméra au lancement et filmez un échiquier physique."
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${APK}" --clobber
+          else
+            gh release create "${TAG}" "${APK}" \
+              --title "AveChessAR ${TAG} (100 % Hors-Ligne)" \
+              --notes "${NOTES}"
+          fi
