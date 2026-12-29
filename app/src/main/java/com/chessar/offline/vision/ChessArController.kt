@@ -54,12 +54,11 @@ data class ChessArUiState(
 )
 
 /**
- * Coordinates the 100% offline real-time pipeline:
- * - FP16 YOLO11s-pose + OpenCV empty-board detector + 60 FPS Lucas-Kanade optical flow
- * - FP16 YOLO11m pieces + CLAHE lighting normalization + top-2 class voting
- * - Automatic empty-board 3D AR virtual pieces simulation (for fun!)
- * - Bundled offline ML Kit face detection for red AR hats on all detected humans
- * - Race-free White <-> Black turn switching + Stockfish 17 native NDK
+ * Coordinates the 100% offline real-time pipeline with decoupled async workers:
+ * - Fast path (every camera frame, 30-60 FPS): OpenCV Lucas-Kanade optical flow for BOTH board & all human heads.
+ * - Head AI worker (parallel coroutine, ~20 Hz): YOLO11n-pose FP16 for 360-degree head tracking (front/profile/back).
+ * - Chess AI worker (parallel coroutine, ~3-4 Hz): FP16 YOLO11-pose board + YOLO11m pieces + empty-board AR simulation.
+ * - Stockfish 17 native NDK worker: race-free White <-> Black move computation.
  */
 class ChessArController(private val context: Context) {
 
@@ -70,14 +69,17 @@ class ChessArController(private val context: Context) {
     private var ortEnv: OrtEnvironment? = null
     private var poseTracker: BoardPoseTracker? = null
     private var pieceRecognizer: PieceRecognizer? = null
-    private val headDetector = HumanHeadDetector()
+    private var headDetector: HumanHeadDetector? = null
     private val stockfish = StockfishUciEngine()
 
     private val frameBusy = AtomicBoolean(false)
+    private val headAiBusy = AtomicBoolean(false)
+    private val chessAiBusy = AtomicBoolean(false)
     private val turnVersion = AtomicLong(0L)
-    private var lastPoseAiMs = 0L
-    private var lastPieceAiMs = 0L
-    private var lastHeadDetectMs = 0L
+
+    @Volatile private var lastPoseAiMs = 0L
+    @Volatile private var lastPieceAiMs = 0L
+    @Volatile private var lastHeadAiMs = 0L
     private var lastAnalyzedFen: String? = null
     private var analysisJob: Job? = null
     private var lastValidBoard: BoardState? = null
@@ -93,6 +95,7 @@ class ChessArController(private val context: Context) {
                 ortEnv = env
                 poseTracker = BoardPoseTracker(context, env)
                 pieceRecognizer = PieceRecognizer(context, env)
+                headDetector = HumanHeadDetector(context, env)
 
                 _uiState.update { it.copy(statusMessage = "Démarrage de Stockfish…") }
                 val (bigNet, smallNet) = StockfishUciEngine.extractNnueFiles(context)
@@ -122,6 +125,10 @@ class ChessArController(private val context: Context) {
         }
     }
 
+    /**
+     * Ultra-fast camera frame handler (stays at 30-60 FPS!):
+     * Runs only lightweight optical flow synchronously; dispatches heavy ONNX models to parallel coroutines.
+     */
     fun processCameraFrame(imageProxy: ImageProxy) {
         if (!_uiState.value.isReady || !frameBusy.compareAndSet(false, true)) {
             imageProxy.close()
@@ -132,163 +139,210 @@ class ChessArController(private val context: Context) {
             val bitmap = imageProxyToUprightBitmap(imageProxy)
             val nowMs = System.currentTimeMillis()
             val nowSec = nowMs / 1000.0
-            val tracker = poseTracker ?: return
-            val recognizer = pieceRecognizer ?: return
-            val startState = _uiState.value
+            val tracker = poseTracker
+            val heads = headDetector
+
+            if (tracker == null || heads == null) {
+                bitmap.recycle()
+                return
+            }
 
             val grayMat = tracker.bitmapToGrayMat(bitmap)
 
-            // 1. Track board corners (FP16 YOLO11-pose + OpenCV empty-board fallback + 60 FPS optical flow)
-            var poseResult: PoseDetectionResult? = null
-            if (startState.isManualCalibrationMode) {
-                poseResult = startState.boardCorners?.let { PoseDetectionResult(it, 1f, fromOpticalFlow = false) }
-                tracker.updatePrevGray(grayMat)
+            // 1. Fast 60 FPS optical flow for ALL human heads (never blocked by chess AI!)
+            val flowHeads = heads.trackHeadsWithOpticalFlow(grayMat, nowMs)
+
+            // 2. Fast 60 FPS optical flow for chessboard corners (unless in manual calibration)
+            val stateSnap = _uiState.value
+            val flowBoard = if (!stateSnap.isManualCalibrationMode) {
+                tracker.trackWithOpticalFlow(grayMat, nowSec)
             } else {
-                val shouldRunPoseAi = startState.boardCorners == null || (nowMs - lastPoseAiMs >= 450L)
-                if (shouldRunPoseAi) {
-                    poseResult = tracker.detectCornersWithAi(bitmap, grayMat, nowSec)
-                    if (poseResult != null) {
-                        lastPoseAiMs = nowMs
-                        tracker.updatePrevGray(grayMat)
-                    } else {
-                        poseResult = tracker.trackWithOpticalFlow(grayMat, nowSec)
-                    }
-                } else {
-                    poseResult = tracker.trackWithOpticalFlow(grayMat, nowSec)
-                }
+                tracker.updatePrevGray(grayMat)
+                null
             }
-            grayMat.release()
 
-            // 0. Detect all human heads for red AR hats (~11 Hz, works even without a chessboard in view)
-            val headsUpdate: List<DetectedHead>? = if (nowMs - lastHeadDetectMs >= 90L) {
-                lastHeadDetectMs = nowMs
-                headDetector.detectHeads(bitmap)
-            } else null
-
-            val currentRotation = _uiState.value.rotationQuarterTurns
-            val effectiveCorners = poseResult?.corners?.rotated(currentRotation)
+            val effectiveFlowCorners = flowBoard?.corners?.rotated(stateSnap.rotationQuarterTurns)
             _uiState.update {
                 it.copy(
                     frameWidth = bitmap.width,
                     frameHeight = bitmap.height,
-                    boardCorners = effectiveCorners ?: it.boardCorners,
-                    boardConfidence = poseResult?.confidence ?: it.boardConfidence,
-                    detectedHeads = headsUpdate ?: it.detectedHeads
+                    boardCorners = effectiveFlowCorners ?: it.boardCorners,
+                    boardConfidence = flowBoard?.confidence ?: it.boardConfidence,
+                    detectedHeads = flowHeads
                 )
             }
 
-            // 2. Recognize pieces every 280ms when unlocked
-            val latestState = _uiState.value
-            if (effectiveCorners != null && !latestState.isPositionLocked && !latestState.isManualCalibrationMode &&
-                (nowMs - lastPieceAiMs >= 280L)
-            ) {
-                lastPieceAiMs = nowMs
-                val versionBeforeRec = turnVersion.get()
-                val rec = recognizer.recognize(bitmap, effectiveCorners)
-
-                if (rec.handDetected) {
-                    _uiState.update {
-                        it.copy(
-                            handDetected = true,
-                            statusMessage = "Main détectée…"
-                        )
-                    }
-                } else if (rec.isBoardEmpty && latestState.manualOverrides.isEmpty()) {
-                    // Empty physical chessboard -> activate fun 3D AR virtual pieces mode!
-                    emptyBoardStreak++
-                    if (emptyBoardStreak >= 2 && versionBeforeRec == turnVersion.get()) {
-                        val fresh = _uiState.value
-                        val simBoard = fresh.simulatedBoard.copy(sideToMove = fresh.sideToMove)
-                        _uiState.update {
-                            it.copy(
-                                handDetected = false,
-                                isSimulatedBoard = true,
-                                simulatedBoard = simBoard,
-                                detectedBoard = simBoard,
-                                isBoardValid = true,
-                                warnings = emptyList(),
-                                statusMessage = "Échiquier vide — Pièces AR simulées"
-                            )
-                        }
-                        triggerStockfishAnalysis(simBoard, versionBeforeRec)
-                    }
-                } else {
-                    // Real pieces detected -> return to real-board recognition
-                    emptyBoardStreak = 0
-                    val freshState = _uiState.value
-                    val activeSide = freshState.sideToMove
-
-                    val sanitized = FenSanitizer.sanitize(
-                        squareCandidates = rec.squareCandidates,
-                        preferredSideToMove = activeSide,
-                        manualOverrides = freshState.manualOverrides,
-                        allowAutoTurnSwitch = false
-                    )
-
-                    var finalBoard = sanitized.board
-                    var nextSide = activeSide
-
-                    val prevValid = lastValidBoard
-                    if (!freshState.isSimulatedBoard && sanitized.isValid && prevValid != null &&
-                        prevValid.sideToMove == activeSide &&
-                        prevValid.squares != finalBoard.squares &&
-                        versionBeforeRec == turnVersion.get()
-                    ) {
-                        val played = ChessRules.detectPlayedMove(prevValid, finalBoard.squares)
-                        if (played != null) {
-                            if (pendingPlayedMoveUci == played.uci) {
-                                nextSide = activeSide.opposite()
-                                finalBoard = finalBoard.copy(sideToMove = nextSide)
-                                pendingPlayedMoveUci = null
-                            } else {
-                                pendingPlayedMoveUci = played.uci
-                            }
-                        } else {
-                            pendingPlayedMoveUci = null
-                        }
-                    } else {
-                        pendingPlayedMoveUci = null
-                    }
-
-                    val isValidNow = ChessRules.isPositionValidForEngine(finalBoard)
-                    if (isValidNow) lastValidBoard = finalBoard
-
-                    val sideLabel = if (nextSide == PieceColor.WHITE) "Blancs" else "Noirs"
-                    val statusMsg = when {
-                        isValidNow -> "Coup conseillé pour les $sideLabel"
-                        sanitized.warnings.isNotEmpty() -> sanitized.warnings.first()
-                        else -> "Filmez tout l'échiquier"
-                    }
-
-                    if (versionBeforeRec == turnVersion.get()) {
-                        _uiState.update {
-                            it.copy(
-                                handDetected = false,
-                                isSimulatedBoard = false,
-                                detectedBoard = finalBoard,
-                                isBoardValid = isValidNow,
-                                sideToMove = nextSide,
-                                warnings = sanitized.warnings,
-                                statusMessage = statusMsg
-                            )
-                        }
-                        if (isValidNow) {
-                            triggerStockfishAnalysis(finalBoard, versionBeforeRec)
-                        }
+            // 3. Dispatch 360-degree Human Pose AI (~18-25 Hz) in parallel without blocking camera loop
+            if (nowMs - lastHeadAiMs >= 45L && headAiBusy.compareAndSet(false, true)) {
+                lastHeadAiMs = nowMs
+                val headBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                scope.launch(Dispatchers.Default) {
+                    try {
+                        val updatedHeads = heads.detectAndUpdateTracks(headBmp, System.currentTimeMillis())
+                        _uiState.update { it.copy(detectedHeads = updatedHeads) }
+                    } catch (_: Exception) {
+                    } finally {
+                        headBmp.recycle()
+                        headAiBusy.set(false)
                     }
                 }
             }
 
+            // 4. Dispatch Chess Board + Piece AI asynchronously (~3-4 Hz) without blocking hats!
+            val needBoardAi = !stateSnap.isManualCalibrationMode &&
+                (stateSnap.boardCorners == null || nowMs - lastPoseAiMs >= 450L)
+            val needPieceAi = !stateSnap.isPositionLocked && !stateSnap.isManualCalibrationMode &&
+                (stateSnap.boardCorners != null) && (nowMs - lastPieceAiMs >= 280L)
+
+            if ((needBoardAi || needPieceAi) && chessAiBusy.compareAndSet(false, true)) {
+                val chessBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                val chessGray = grayMat.clone()
+                scope.launch(Dispatchers.Default) {
+                    try {
+                        runChessAiPass(chessBmp, chessGray, needBoardAi, needPieceAi)
+                    } catch (_: Exception) {
+                    } finally {
+                        chessBmp.recycle()
+                        chessGray.release()
+                        chessAiBusy.set(false)
+                    }
+                }
+            }
+
+            grayMat.release()
             bitmap.recycle()
         } catch (_: Exception) {
-            // Keep camera pipeline resilient on transient frame errors
         } finally {
             imageProxy.close()
             frameBusy.set(false)
         }
     }
 
-    /** Plays Stockfish's recommended move on the virtual AR board and computes the next reply. */
+    private fun runChessAiPass(
+        bitmap: Bitmap,
+        grayMat: org.opencv.core.Mat,
+        runBoardAi: Boolean,
+        runPieceAi: Boolean
+    ) {
+        val tracker = poseTracker ?: return
+        val recognizer = pieceRecognizer ?: return
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000.0
+
+        var effectiveCorners = _uiState.value.boardCorners
+        if (runBoardAi) {
+            lastPoseAiMs = nowMs
+            val poseResult = tracker.detectCornersWithAi(bitmap, grayMat, nowSec)
+            if (poseResult != null) {
+                tracker.updatePrevGray(grayMat)
+                effectiveCorners = poseResult.corners.rotated(_uiState.value.rotationQuarterTurns)
+                _uiState.update {
+                    it.copy(
+                        boardCorners = effectiveCorners,
+                        boardConfidence = poseResult.confidence
+                    )
+                }
+            }
+        }
+
+        val latestState = _uiState.value
+        if (runPieceAi && effectiveCorners != null && !latestState.isPositionLocked && !latestState.isManualCalibrationMode) {
+            lastPieceAiMs = nowMs
+            val versionBeforeRec = turnVersion.get()
+            val rec = recognizer.recognize(bitmap, effectiveCorners)
+
+            if (rec.handDetected) {
+                _uiState.update {
+                    it.copy(
+                        handDetected = true,
+                        statusMessage = "Main détectée…"
+                    )
+                }
+            } else if (rec.isBoardEmpty && latestState.manualOverrides.isEmpty()) {
+                emptyBoardStreak++
+                if (emptyBoardStreak >= 2 && versionBeforeRec == turnVersion.get()) {
+                    val fresh = _uiState.value
+                    val simBoard = fresh.simulatedBoard.copy(sideToMove = fresh.sideToMove)
+                    _uiState.update {
+                        it.copy(
+                            handDetected = false,
+                            isSimulatedBoard = true,
+                            simulatedBoard = simBoard,
+                            detectedBoard = simBoard,
+                            isBoardValid = true,
+                            warnings = emptyList(),
+                            statusMessage = "Échiquier vide — Pièces AR simulées"
+                        )
+                    }
+                    triggerStockfishAnalysis(simBoard, versionBeforeRec)
+                }
+            } else {
+                emptyBoardStreak = 0
+                val freshState = _uiState.value
+                val activeSide = freshState.sideToMove
+
+                val sanitized = FenSanitizer.sanitize(
+                    squareCandidates = rec.squareCandidates,
+                    preferredSideToMove = activeSide,
+                    manualOverrides = freshState.manualOverrides,
+                    allowAutoTurnSwitch = false
+                )
+
+                var finalBoard = sanitized.board
+                var nextSide = activeSide
+
+                val prevValid = lastValidBoard
+                if (!freshState.isSimulatedBoard && sanitized.isValid && prevValid != null &&
+                    prevValid.sideToMove == activeSide &&
+                    prevValid.squares != finalBoard.squares &&
+                    versionBeforeRec == turnVersion.get()
+                ) {
+                    val played = ChessRules.detectPlayedMove(prevValid, finalBoard.squares)
+                    if (played != null) {
+                        if (pendingPlayedMoveUci == played.uci) {
+                            nextSide = activeSide.opposite()
+                            finalBoard = finalBoard.copy(sideToMove = nextSide)
+                            pendingPlayedMoveUci = null
+                        } else {
+                            pendingPlayedMoveUci = played.uci
+                        }
+                    } else {
+                        pendingPlayedMoveUci = null
+                    }
+                } else {
+                    pendingPlayedMoveUci = null
+                }
+
+                val isValidNow = ChessRules.isPositionValidForEngine(finalBoard)
+                if (isValidNow) lastValidBoard = finalBoard
+
+                val sideLabel = if (nextSide == PieceColor.WHITE) "Blancs" else "Noirs"
+                val statusMsg = when {
+                    isValidNow -> "Coup conseillé pour les $sideLabel"
+                    sanitized.warnings.isNotEmpty() -> sanitized.warnings.first()
+                    else -> "Filmez tout l'échiquier"
+                }
+
+                if (versionBeforeRec == turnVersion.get()) {
+                    _uiState.update {
+                        it.copy(
+                            handDetected = false,
+                            isSimulatedBoard = false,
+                            detectedBoard = finalBoard,
+                            isBoardValid = isValidNow,
+                            sideToMove = nextSide,
+                            warnings = sanitized.warnings,
+                            statusMessage = statusMsg
+                        )
+                    }
+                    if (isValidNow) {
+                        triggerStockfishAnalysis(finalBoard, versionBeforeRec)
+                    }
+                }
+            }
+        }
+    }
+
     fun playSimulatedBestMove() {
         val current = _uiState.value
         val move = current.analysis?.bestMove?.move ?: return
@@ -314,7 +368,6 @@ class ChessArController(private val context: Context) {
         triggerStockfishAnalysis(nextBoard, newVersion)
     }
 
-    /** Resets the virtual AR game back to the standard starting position. */
     fun resetSimulatedBoard() {
         val newVersion = turnVersion.incrementAndGet()
         lastAnalyzedFen = null
@@ -511,7 +564,7 @@ class ChessArController(private val context: Context) {
         scope.cancel()
         poseTracker?.close()
         pieceRecognizer?.close()
-        headDetector.close()
+        headDetector?.close()
         stockfish.close()
         ortEnv?.close()
     }

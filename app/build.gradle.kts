@@ -105,7 +105,6 @@ dependencies {
     // Offline Computer Vision & ML Inference
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     implementation("org.opencv:opencv:4.10.0")
-    implementation("com.google.mlkit:face-detection:16.1.7")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

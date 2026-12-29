@@ -179,4 +179,51 @@ class ChessArPipelineTest {
         assertEquals(8, dets[0].secondClassId)
         assertEquals(0.41f, dets[0].secondConfidence, 1e-4f)
     }
+
+    @Test
+    fun humanPoseExtractsHeadFromFrontSideProfileAndBackOfHead() {
+        // 1. Frontal face with tilted eyes (rightEye on left of screen, leftEye on right)
+        val frontKpts = arrayOf(
+            com.chessar.offline.vision.PoseKeypoint(500f, 320f, 0.95f), // nose
+            com.chessar.offline.vision.PoseKeypoint(540f, 290f, 0.95f), // leftEye
+            com.chessar.offline.vision.PoseKeypoint(460f, 270f, 0.95f), // rightEye
+            com.chessar.offline.vision.PoseKeypoint(580f, 305f, 0.90f), // leftEar
+            com.chessar.offline.vision.PoseKeypoint(420f, 285f, 0.90f), // rightEar
+            com.chessar.offline.vision.PoseKeypoint(640f, 480f, 0.90f), // leftShoulder
+            com.chessar.offline.vision.PoseKeypoint(360f, 480f, 0.90f)  // rightShoulder
+        )
+        val frontHead = com.chessar.offline.vision.extractHeadFromPose(320f, 200f, 680f, 900f, frontKpts)
+        assertNotNull(frontHead)
+        assertEquals(500f, frontHead!!.centerX, 2f)
+        assertTrue("Tilted eyes should produce non-zero roll", abs(frontHead.rollDegrees) > 5f)
+
+        // 2. Side profile (only 1 ear + nose visible, other eye/ear occluded!)
+        val profileKpts = arrayOf(
+            com.chessar.offline.vision.PoseKeypoint(560f, 310f, 0.85f), // nose
+            com.chessar.offline.vision.PoseKeypoint(0f, 0f, 0.05f),     // occluded
+            com.chessar.offline.vision.PoseKeypoint(540f, 285f, 0.80f), // visible eye
+            com.chessar.offline.vision.PoseKeypoint(0f, 0f, 0.02f),     // occluded ear
+            com.chessar.offline.vision.PoseKeypoint(470f, 295f, 0.90f), // visible ear
+            com.chessar.offline.vision.PoseKeypoint(510f, 470f, 0.85f), // shoulder
+            com.chessar.offline.vision.PoseKeypoint(490f, 470f, 0.85f)  // shoulder
+        )
+        val profileHead = com.chessar.offline.vision.extractHeadFromPose(420f, 210f, 600f, 900f, profileKpts)
+        assertNotNull("Side profile must still produce a head for the red hat", profileHead)
+        assertTrue(profileHead!!.centerX in 470f..540f)
+
+        // 3. Back of head (face completely turned away — only shoulders + bbox top visible!)
+        val backKpts = arrayOf(
+            com.chessar.offline.vision.PoseKeypoint(0f, 0f, 0.01f),
+            com.chessar.offline.vision.PoseKeypoint(0f, 0f, 0.01f),
+            com.chessar.offline.vision.PoseKeypoint(0f, 0f, 0.01f),
+            com.chessar.offline.vision.PoseKeypoint(0f, 0f, 0.05f),
+            com.chessar.offline.vision.PoseKeypoint(0f, 0f, 0.05f),
+            com.chessar.offline.vision.PoseKeypoint(380f, 460f, 0.92f),
+            com.chessar.offline.vision.PoseKeypoint(620f, 460f, 0.92f)
+        )
+        val backHead = com.chessar.offline.vision.extractHeadFromPose(340f, 220f, 660f, 920f, backKpts)
+        assertNotNull("Back of head must still keep the red hat!", backHead)
+        assertEquals(500f, backHead!!.centerX, 2f)
+        assertTrue(backHead.topY in 220f..280f)
+    }
 }
