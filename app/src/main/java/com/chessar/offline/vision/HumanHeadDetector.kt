@@ -466,62 +466,102 @@ fun extractHeadFromPose(
     val headKpts = listOfNotNull(nose, lEye, rEye, lEar, rEar)
     if (headKpts.isEmpty() && shoulderDist == null) return null
 
+    // Reject neck-cropped torsos where no head keypoints exist and bbox top is right at shoulder level
+    if (headKpts.isEmpty() && lSh != null && rSh != null && shoulderDist != null) {
+        val shY = min(lSh.y, rSh.y)
+        if (shY - y1 < shoulderDist * 0.22f) return null
+    }
+
+    val singleEar = if ((lEar != null) xor (rEar != null)) (lEar ?: rEar) else null
+    val frontFacePt = nose ?: lEye ?: rEye
+    val eyeSpan = if (lEye != null && rEye != null) {
+        hypot((lEye.x - rEye.x).toDouble(), (lEye.y - rEye.y).toDouble()).toFloat()
+    } else 0f
+    val earToFaceDist = if (singleEar != null && frontFacePt != null) {
+        hypot((singleEar.x - frontFacePt.x).toDouble(), (singleEar.y - frontFacePt.y).toDouble()).toFloat()
+    } else 0f
+
+    // Detect 3/4 or side-profile pose where eyes are foreshortened and only one ear is visible
+    val isSideProfile = singleEar != null && frontFacePt != null &&
+        (lEar == null || rEar == null) &&
+        (lEye == null || rEye == null || eyeSpan < earToFaceDist * 0.95f)
+
+    // 1. Cranium width (immune to foreshortened profile eye-pairs)
     val rawWidth = when {
         lEar != null && rEar != null ->
-            hypot((lEar.x - rEar.x).toDouble(), (lEar.y - rEar.y).toDouble()).toFloat() * 1.18f
-        lEye != null && rEye != null ->
-            hypot((lEye.x - rEye.x).toDouble(), (lEye.y - rEye.y).toDouble()).toFloat() * 2.35f
-        (lEar != null || rEar != null) && (nose != null || lEye != null || rEye != null) -> {
-            val ear = lEar ?: rEar!!
-            val face = lEye ?: rEye ?: nose!!
-            val d = hypot((ear.x - face.x).toDouble(), (ear.y - face.y).toDouble()).toFloat() * 2.05f
-            if (shoulderDist != null) max(d, shoulderDist * 0.42f) else d
+            hypot((lEar.x - rEar.x).toDouble(), (lEar.y - rEar.y).toDouble()).toFloat() * 1.16f
+        isSideProfile -> {
+            val profileDepth = earToFaceDist * 2.08f
+            if (shoulderDist != null) max(profileDepth, shoulderDist * 0.41f) else profileDepth
         }
-        shoulderDist != null -> shoulderDist * 0.41f
+        lEye != null && rEye != null ->
+            eyeSpan * 2.32f
+        shoulderDist != null -> shoulderDist * 0.42f
         else -> boxW * 0.38f
     }
-    val headWidth = rawWidth.coerceIn(max(36f, boxW * 0.16f), boxW * 0.78f)
+    val headWidth = rawWidth.coerceIn(max(36f, boxW * 0.16f), boxW * 0.80f)
     val headHeight = headWidth * 1.15f
 
+    // 2. True 3D cranium horizontal center (shifts from nose tip toward ear/occiput in side profile!)
     val centerX = when {
         lEar != null && rEar != null -> (lEar.x + rEar.x) * 0.5f
-        lEye != null && rEye != null -> (lEye.x + rEye.x) * 0.5f
-        (lEar != null || rEar != null) && (nose != null || lEye != null || rEye != null) -> {
-            val ear = lEar ?: rEar!!
-            val face = lEye ?: rEye ?: nose!!
-            ear.x * 0.62f + face.x * 0.38f
+        isSideProfile -> {
+            (frontFacePt.x + (singleEar.x - frontFacePt.x) * 0.90f)
+                .coerceIn(x1 + headWidth * 0.25f, x2 - headWidth * 0.25f)
         }
+        lEye != null && rEye != null -> (lEye.x + rEye.x) * 0.5f
         headKpts.isNotEmpty() -> headKpts.map { it.x }.average().toFloat()
         lSh != null && rSh != null -> (lSh.x + rSh.x) * 0.5f
         else -> (x1 + x2) * 0.5f
     }
 
-    val upperHeadPts = listOfNotNull(lEye, rEye, lEar, rEar)
-    val topY = when {
-        upperHeadPts.isNotEmpty() -> {
-            val eyeEarY = upperHeadPts.map { it.y }.average().toFloat()
-            (eyeEarY - headWidth * 0.24f).coerceIn(y1, y1 + headWidth * 0.58f)
+    // 3. Vertical crown/brim placement fusing person bbox top (y1 = hair crown) with eye/ear height
+    val isBackOfHead = nose == null && lEye == null && rEye == null
+    val eyePts = listOfNotNull(lEye, rEye)
+    val earPts = listOfNotNull(lEar, rEar)
+    val desiredBrimY = when {
+        eyePts.isNotEmpty() -> {
+            val eyeY = eyePts.map { it.y }.average().toFloat()
+            // Blend skull-top-to-eyes ratio (48%) with anatomical offset above eyes
+            val fromSkullTop = y1 + (eyeY - y1).coerceAtLeast(headWidth * 0.35f) * 0.50f
+            val fromEyes = eyeY - headWidth * 0.34f
+            (fromSkullTop * 0.55f + fromEyes * 0.45f).coerceAtMost(eyeY - headWidth * 0.20f)
         }
-        nose != null -> (nose.y - headWidth * 0.44f).coerceIn(y1, y1 + headWidth * 0.58f)
-        else -> y1 + headWidth * 0.28f
+        isBackOfHead && earPts.isNotEmpty() -> {
+            val earY = earPts.map { it.y }.average().toFloat()
+            // Back of head: sit on upper cranium (~46% down from hair top to ears), well above ears!
+            y1 + (earY - y1).coerceAtLeast(headWidth * 0.45f) * 0.46f
+        }
+        nose != null -> {
+            nose.y - headWidth * 0.46f
+        }
+        else -> y1 + headWidth * 0.36f
     }
+    // ArChessOverlay & ArPhotoCompositor place brim pivot at topY + headHeight * 0.11f
+    val topY = (desiredBrimY - headHeight * 0.11f).coerceIn(y1 - headWidth * 0.10f, y2)
 
-    val tiltPair: Pair<PoseKeypoint, PoseKeypoint>? = when {
-        lEye != null && rEye != null -> lEye to rEye
-        lEar != null && rEar != null -> lEar to rEar
-        else -> null
+    // 4. Head roll angle (guarded by minimum frontal baseline so foreshortened profile eyes never twist the hat!)
+    val rollDegrees = when {
+        !isSideProfile && lEye != null && rEye != null -> {
+            val leftOnScreen = if (lEye.x <= rEye.x) lEye else rEye
+            val rightOnScreen = if (lEye.x <= rEye.x) rEye else lEye
+            val dx = rightOnScreen.x - leftOnScreen.x
+            val dy = rightOnScreen.y - leftOnScreen.y
+            if (dx >= headWidth * 0.26f) {
+                (-(atan2(dy.toDouble(), dx.toDouble()) * 180.0 / PI).toFloat()).coerceIn(-42f, 42f)
+            } else 0f
+        }
+        lEar != null && rEar != null -> {
+            val leftOnScreen = if (lEar.x <= rEar.x) lEar else rEar
+            val rightOnScreen = if (lEar.x <= rEar.x) rEar else lEar
+            val dx = rightOnScreen.x - leftOnScreen.x
+            val dy = rightOnScreen.y - leftOnScreen.y
+            if (dx >= headWidth * 0.35f) {
+                (-(atan2(dy.toDouble(), dx.toDouble()) * 180.0 / PI).toFloat()).coerceIn(-42f, 42f)
+            } else 0f
+        }
+        else -> 0f
     }
-    val rollDegrees = if (tiltPair != null) {
-        val (a, b) = tiltPair
-        val leftOnScreen = if (a.x <= b.x) a else b
-        val rightOnScreen = if (a.x <= b.x) b else a
-        val dx = rightOnScreen.x - leftOnScreen.x
-        val dy = rightOnScreen.y - leftOnScreen.y
-        if (dx > 6f) {
-            val screenTilt = (atan2(dy.toDouble(), dx.toDouble()) * 180.0 / PI).toFloat()
-            (-screenTilt).coerceIn(-45f, 45f)
-        } else 0f
-    } else 0f
 
     return DetectedHead(
         centerX = centerX,

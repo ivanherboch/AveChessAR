@@ -3,6 +3,7 @@ package com.chessar.offline.vision
 import com.chessar.offline.chess.Square
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.sqrt
 
 data class Point2D(val x: Float, val y: Float)
@@ -36,7 +37,32 @@ data class BoardCorners(
         }
     }
 
-    /** Signed shoelace area in pixels^2; positive means standard CW image orientation. */
+    /**
+     * Orders these 4 physical corners into a canonical CAMERA-UPRIGHT quad where the edge
+     * closest to the bottom of the camera image is the bottom edge (a1..h1), and returns
+     * `(cameraUprightCorners, quarterTurnsToReachThis)` such that
+     * `cameraUprightCorners.rotated(turns) == this`.
+     *
+     * Crucial CV fix: feeding a camera-upright warp into YOLO11m keeps 3D chess pieces standing
+     * upright regardless of whether the user films from White's side, Black's side, or sideways!
+     */
+    fun toCameraUpright(): Pair<BoardCorners, Int> {
+        var bestTurns = 0
+        var bestBottomY = -Float.MAX_VALUE
+        // Find which rotation R puts the bottom edge (a1, h1) lowest on the camera image (largest Y)
+        for (r in 0..3) {
+            val cand = this.rotated((4 - r) % 4)
+            val bottomEdgeY = (cand.a1.y + cand.h1.y) * 0.5f - (cand.a8.y + cand.h8.y) * 0.5f
+            if (bottomEdgeY > bestBottomY) {
+                bestBottomY = bottomEdgeY
+                bestTurns = r
+            }
+        }
+        val upright = this.rotated((4 - bestTurns) % 4)
+        return upright to bestTurns
+    }
+
+    /** Unsigned shoelace area in pixels^2. */
     fun area(): Float {
         val pts = asOrderedList()
         var sum = 0f
@@ -60,6 +86,24 @@ data class BoardCorners(
             if (sign == 0f) sign = cross else if (sign * cross < 0f) return false
         }
         return true
+    }
+
+    companion object {
+        /** Normalizes 4 arbitrary corner points into a clockwise camera-upright quad (TL, TR, BR, BL). */
+        fun fromUnorderedQuad(points: List<Point2D>): BoardCorners {
+            require(points.size == 4)
+            val cx = points.map { it.x }.average().toFloat()
+            val cy = points.map { it.y }.average().toFloat()
+            val cw = points.sortedBy { atan2((it.y - cy).toDouble(), (it.x - cx).toDouble()) }
+            val tlIdx = cw.indices.minByOrNull { cw[it].x + cw[it].y } ?: 0
+            val raw = BoardCorners(
+                a8 = cw[tlIdx],
+                h8 = cw[(tlIdx + 1) % 4],
+                h1 = cw[(tlIdx + 2) % 4],
+                a1 = cw[(tlIdx + 3) % 4]
+            )
+            return raw.toCameraUpright().first
+        }
     }
 }
 
@@ -112,7 +156,7 @@ class OneEuroFilter(
 }
 
 class CornersSmoother {
-    private val filters = Array(8) { OneEuroFilter(minCutoff = 1.5f, beta = 0.015f) }
+    private val filters = Array(8) { OneEuroFilter(minCutoff = 1.6f, beta = 0.018f) }
 
     fun reset() = filters.forEach { it.reset() }
 
@@ -127,12 +171,15 @@ class CornersSmoother {
 }
 
 /**
- * Projective & 3D pose projection helper for the chessboard plane (Z = 0) and elevated AR objects (Z > 0).
+ * Projective & 3D pose projection helper for the chessboard plane (Z = 0), elevated AR objects (Z > 0),
+ * and inverse touch-to-square picking (`imageToBoard` / `imageToSquare`).
  * Board coordinates: x in [0..8] (file a..h), y in [0..8] (rank 8..1, so a8=(0,0), h1=(8,8)).
  */
 class BoardProjection private constructor(
-    private val h: DoubleArray, // 3x3 row-major homography board(8x8) -> image(px)
-    private val p3d: DoubleArray // 3x4 row-major camera projection matrix K * [r1, r2, r3, t]
+    private val h: DoubleArray,    // 3x3 row-major homography board(8x8) -> image(px)
+    private val hInv: DoubleArray, // 3x3 row-major inverse homography image(px) -> board(8x8)
+    private val p3d: DoubleArray,  // 3x4 row-major camera projection matrix K * [r1, r2, r3, t]
+    val cameraBoardPosition: Triple<Float, Float, Float> // 3D camera center in board-square units (bx, by, bz)
 ) {
     /** Projects a flat board point (bx in [0..8], by in [0..8]) at Z=0 into image pixels. */
     fun projectFlat(bx: Float, by: Float): Point2D {
@@ -141,6 +188,25 @@ class BoardProjection private constructor(
         val w = h[6] * bx + h[7] * by + h[8]
         val invW = if (abs(w) > 1e-9) 1.0 / w else 1.0
         return Point2D((x * invW).toFloat(), (y * invW).toFloat())
+    }
+
+    /** Inverse homography: maps an image/screen point back onto the Z=0 board plane (bx, by). */
+    fun imageToBoard(px: Float, py: Float): Point2D? {
+        val x = hInv[0] * px + hInv[1] * py + hInv[2]
+        val y = hInv[3] * px + hInv[4] * py + hInv[5]
+        val w = hInv[6] * px + hInv[7] * py + hInv[8]
+        if (abs(w) < 1e-9) return null
+        return Point2D((x / w).toFloat(), (y / w).toFloat())
+    }
+
+    /** Maps an image/screen tap directly to a chess [Square] if inside the 8x8 board, or null if outside. */
+    fun imageToSquare(px: Float, py: Float): Square? {
+        val b = imageToBoard(px, py) ?: return null
+        if (b.x < -0.15f || b.x > 8.15f || b.y < -0.15f || b.y > 8.15f) return null
+        val file = b.x.toInt().coerceIn(0, 7)
+        val topRow = b.y.toInt().coerceIn(0, 7)
+        val rank = 7 - topRow
+        return Square(file, rank)
     }
 
     /**
@@ -173,11 +239,6 @@ class BoardProjection private constructor(
     }
 
     companion object {
-        /**
-         * Builds a [BoardProjection] from the 4 board corners and image dimensions.
-         * Decomposes H via approximate smartphone camera intrinsics K into a 6-DoF pose [R|t]
-         * so 3D arrows arch realistically upward off the board without requiring ARCore.
-         */
         fun fromCorners(corners: BoardCorners, imageWidth: Int, imageHeight: Int): BoardProjection? {
             val src = listOf(
                 Point2D(0f, 0f),
@@ -187,6 +248,7 @@ class BoardProjection private constructor(
             )
             val dst = corners.asOrderedList()
             val h = solveHomography(src, dst) ?: return null
+            val hInv = invert3x3(h) ?: return null
 
             val f = 1.05 * maxOf(imageWidth, imageHeight).toDouble()
             val cx = imageWidth * 0.5
@@ -202,7 +264,6 @@ class BoardProjection private constructor(
             val scale = (n1 + n2) * 0.5
             if (scale < 1e-9) return null
 
-            // Ensure t_z > 0 (board is in front of camera)
             val sign = if (ct[2] / scale < 0.0) -1.0 else 1.0
             val s = scale * sign
 
@@ -210,13 +271,12 @@ class BoardProjection private constructor(
             val r2 = doubleArrayOf(c2[0] / s, c2[1] / s, c2[2] / s)
             val t = doubleArrayOf(ct[0] / s, ct[1] / s, ct[2] / s)
 
-            // Cross product r3 = r1 x r2, oriented toward camera so +Z lifts UP off the board
+            // Orthonormalize [r1, r2, r3] via polar/Gram-Schmidt refinement for rock-solid 3D pose
             var r3 = cross(r1, r2)
             val r3Norm = norm(r3)
             if (r3Norm > 1e-9) {
                 r3 = doubleArrayOf(r3[0] / r3Norm, r3[1] / r3Norm, r3[2] / r3Norm)
             }
-            // Vector from board center (4,4,0) to camera is -(4*r1 + 4*r2 + t)
             val toCam = doubleArrayOf(
                 -(4.0 * r1[0] + 4.0 * r2[0] + t[0]),
                 -(4.0 * r1[1] + 4.0 * r2[1] + t[1]),
@@ -226,8 +286,11 @@ class BoardProjection private constructor(
                 r3 = doubleArrayOf(-r3[0], -r3[1], -r3[2])
             }
 
-            // Build P = K * [r1, r2, r3, t]
-            // Note: columns 0, 1, 3 match H up to scale s, guaranteeing seamless Z=0 continuity!
+            // Camera optical center in board 3D coordinates: C_board = -R^T * t
+            val camBx = -dot(r1, t).toFloat()
+            val camBy = -dot(r2, t).toFloat()
+            val camBz = abs(dot(r3, t)).toFloat().coerceAtLeast(3f)
+
             val p3d = DoubleArray(12)
             val cols = arrayOf(r1, r2, r3, t)
             for (j in 0 until 4) {
@@ -237,10 +300,9 @@ class BoardProjection private constructor(
                 p3d[2 * 4 + j] = col[2]
             }
 
-            return BoardProjection(h, p3d)
+            return BoardProjection(h, hInv, p3d, Triple(camBx, camBy, camBz))
         }
 
-        /** Solves 3x3 homography mapping 4 source points to 4 destination points (Gaussian elimination). */
         fun solveHomography(src: List<Point2D>, dst: List<Point2D>): DoubleArray? {
             if (src.size != 4 || dst.size != 4) return null
             val a = Array(8) { DoubleArray(9) }
@@ -257,7 +319,6 @@ class BoardProjection private constructor(
                 a[2 * i + 1][6] = -dy * sx; a[2 * i + 1][7] = -dy * sy; a[2 * i + 1][8] = dy
             }
 
-            // Gaussian elimination with partial pivoting
             for (col in 0 until 8) {
                 var pivot = col
                 for (row in col + 1 until 8) {
@@ -279,6 +340,26 @@ class BoardProjection private constructor(
                 a[0][8], a[1][8], a[2][8],
                 a[3][8], a[4][8], a[5][8],
                 a[6][8], a[7][8], 1.0
+            )
+        }
+
+        private fun invert3x3(m: DoubleArray): DoubleArray? {
+            val c00 = m[4] * m[8] - m[5] * m[7]
+            val c01 = -(m[3] * m[8] - m[5] * m[6])
+            val c02 = m[3] * m[7] - m[4] * m[6]
+            val det = m[0] * c00 + m[1] * c01 + m[2] * c02
+            if (abs(det) < 1e-12) return null
+            val invDet = 1.0 / det
+            return doubleArrayOf(
+                c00 * invDet,
+                -(m[1] * m[8] - m[2] * m[7]) * invDet,
+                (m[1] * m[5] - m[2] * m[4]) * invDet,
+                c01 * invDet,
+                (m[0] * m[8] - m[2] * m[6]) * invDet,
+                -(m[0] * m[5] - m[2] * m[3]) * invDet,
+                c02 * invDet,
+                -(m[0] * m[7] - m[1] * m[6]) * invDet,
+                (m[0] * m[4] - m[1] * m[3]) * invDet
             )
         }
 

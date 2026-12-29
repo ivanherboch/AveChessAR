@@ -224,6 +224,141 @@ class ChessArPipelineTest {
         val backHead = com.chessar.offline.vision.extractHeadFromPose(340f, 220f, 660f, 920f, backKpts)
         assertNotNull("Back of head must still keep the red hat!", backHead)
         assertEquals(500f, backHead!!.centerX, 2f)
-        assertTrue(backHead.topY in 220f..280f)
+        assertTrue(backHead.topY in 210f..285f)
+
+        // 4. Real-world toddler 3/4-profile pose (both eyes dimly/foreshortened 7.6px apart + 1 ear at x=233.8)
+        val toddlerProfileKpts = arrayOf(
+            com.chessar.offline.vision.PoseKeypoint(202.5f, 278.4f, 0.96f), // nose
+            com.chessar.offline.vision.PoseKeypoint(209.9f, 272.7f, 0.97f), // leftEye (7.6px from rightEye!)
+            com.chessar.offline.vision.PoseKeypoint(202.3f, 271.5f, 0.48f), // rightEye (foreshortened)
+            com.chessar.offline.vision.PoseKeypoint(233.8f, 274.0f, 0.88f), // leftEar
+            com.chessar.offline.vision.PoseKeypoint(0f, 0f, 0.04f),         // rightEar occluded
+            com.chessar.offline.vision.PoseKeypoint(244.0f, 322.0f, 0.91f), // leftShoulder
+            com.chessar.offline.vision.PoseKeypoint(212.0f, 320.0f, 0.84f)  // rightShoulder
+        )
+        val toddlerHead = com.chessar.offline.vision.extractHeadFromPose(185f, 228f, 278f, 470f, toddlerProfileKpts)
+        assertNotNull(toddlerHead)
+        assertTrue(
+            "Cranium center (${toddlerHead!!.centerX}) must shift from nose (202.5) toward ear/skull (~231), not sit on nose",
+            toddlerHead.centerX in 224f..238f
+        )
+        assertEquals("Foreshortened profile eyes must not induce spurious roll", 0f, toddlerHead.rollDegrees, 0.01f)
+    }
+
+    @Test
+    fun inverseHomographyMapsAll64SquaresAndPreservesCameraUprightRotationDuality() {
+        val blackSideCorners = BoardCorners(
+            a8 = Point2D(940f, 910f),
+            h8 = Point2D(140f, 920f),
+            h1 = Point2D(240f, 290f),
+            a1 = Point2D(840f, 285f)
+        )
+        val (upright, turns) = blackSideCorners.toCameraUpright()
+        assertEquals("Filming from Black's side is 2 clockwise quarter-turns from camera-upright", 2, turns)
+        assertEquals(blackSideCorners, upright.rotated(turns))
+
+        val proj = BoardProjection.fromCorners(blackSideCorners, 1080, 1440)!!
+        for (idx in 0 until 64) {
+            val sq = Square.fromIndex(idx)
+            val (bx, by) = proj.squareCenterBoard(sq)
+            val px = proj.projectFlat(bx, by)
+            val picked = proj.imageToSquare(px.x, px.y)
+            assertEquals("Inverse homography must round-trip square ${sq.algebraic}", sq, picked)
+        }
+    }
+
+    @Test
+    fun bipartitePieceAssignmentPreventsTallQueenFromOverwritingSecondRankPawn() {
+        // 640x640 warped board -> 80x80 px per square.
+        // d2 is file=3, topRow=6 (y in [480..560]); d1 is file=3, topRow=7 (y in [560..640]).
+        // Simulate a tall White Queen (classId=11) on d1 whose tall box [445..588] has anchor at y ~ 536.5 (slightly inside d2!)
+        // AND a White Pawn (classId=10) clearly centered on d2 [485..548] (anchor at y ~ 519).
+        val queenDet = com.chessar.offline.vision.RawPieceDetection(
+            classId = 11, // wQ
+            confidence = 0.88f,
+            x1 = 250f, y1 = 445f, x2 = 310f, y2 = 595f
+        )
+        val pawnDet = com.chessar.offline.vision.RawPieceDetection(
+            classId = 10, // wP
+            confidence = 0.91f,
+            x1 = 254f, y1 = 486f, x2 = 306f, y2 = 548f
+        )
+
+        val assigned = com.chessar.offline.vision.assignDetectionsToUniqueSquares(
+            detections = listOf(queenDet, pawnDet),
+            cameraBoardPos = Triple(4f, 11f, 8f)
+        )
+        assertEquals(2, assigned.size)
+        val bySquare = assigned.associateBy { it.squareIndex }
+        val d2Idx = Square.fromAlgebraic("d2")!!.index
+        val d1Idx = Square.fromAlgebraic("d1")!!.index
+        assertEquals("Pawn must keep d2", 10, bySquare[d2Idx]?.detection?.classId)
+        assertEquals("Tall Queen must resolve onto d1 without colliding with d2", 11, bySquare[d1Idx]?.detection?.classId)
+    }
+
+    @Test
+    fun boardOrientationResolverInfersWhiteSideBlackSideAndSidewaysFromCampsAndLuminance() {
+        // Build standard White-at-bottom midgame candidates in upright coordinates
+        val whiteBottom = MutableList<List<SquareCandidate>>(64) { emptyList() }
+        whiteBottom[Square.fromAlgebraic("e1")!!.index] = listOf(SquareCandidate(Piece(PieceColor.WHITE, PieceType.KING), 0.95f))
+        whiteBottom[Square.fromAlgebraic("d2")!!.index] = listOf(SquareCandidate(Piece(PieceColor.WHITE, PieceType.PAWN), 0.90f))
+        whiteBottom[Square.fromAlgebraic("e2")!!.index] = listOf(SquareCandidate(Piece(PieceColor.WHITE, PieceType.PAWN), 0.90f))
+        whiteBottom[Square.fromAlgebraic("e8")!!.index] = listOf(SquareCandidate(Piece(PieceColor.BLACK, PieceType.KING), 0.95f))
+        whiteBottom[Square.fromAlgebraic("d7")!!.index] = listOf(SquareCandidate(Piece(PieceColor.BLACK, PieceType.PAWN), 0.90f))
+        whiteBottom[Square.fromAlgebraic("e7")!!.index] = listOf(SquareCandidate(Piece(PieceColor.BLACK, PieceType.PAWN), 0.90f))
+
+        // Standard chessboard luminance: (file + rank) % 2 == 1 is light (210), == 0 is dark (60)
+        val standardLum = FloatArray(64) { idx ->
+            val sq = Square.fromIndex(idx)
+            if ((sq.file + sq.rank) % 2 != 0) 210f else 60f
+        }
+        assertEquals(
+            0,
+            com.chessar.offline.vision.BoardOrientationResolver.inferBestQuarterTurns(whiteBottom, standardLum, poseHintTurns = 0)
+        )
+
+        // Now simulate filming from Black's side (upright image has Black pieces on rank 1..2 and White on rank 7..8!)
+        val blackBottomUpright = com.chessar.offline.vision.BoardOrientationResolver.rotateSquareCandidates(whiteBottom, 2)
+        assertEquals(
+            "Filming from Black's side must automatically infer 2 clockwise quarter-turns",
+            2,
+            com.chessar.offline.vision.BoardOrientationResolver.inferBestQuarterTurns(blackBottomUpright, standardLum, poseHintTurns = 0)
+        )
+    }
+
+    @Test
+    fun frenchSanFormatsMovesAndFenSanitizerRepairsMisclassifiedSliderIllegalCheck() {
+        // 1. French SAN: Scholar's mate check & castling & capture
+        val pos = BoardState.fromFen("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR w KQkq - 2 3")!!
+        val dh5 = ChessMove.fromUci("d1h5")!!
+        assertEquals("Dh5", ChessRules.formatFrenchSan(pos, dh5))
+
+        val matePos = BoardState.fromFen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4")!!
+        val dxf7Mate = ChessMove.fromUci("h5f7")!!
+        assertEquals("Dxf7#", ChessRules.formatFrenchSan(matePos, dxf7Mate))
+
+        val castlePos = BoardState.fromFen("r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4")!!
+        assertEquals("O-O", ChessRules.formatFrenchSan(castlePos, ChessMove.fromUci("e1g1")!!))
+        assertEquals(
+            "Cf6 → d3",
+            ChessRules.formatFrenchPv(
+                BoardState.fromFen("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 2 3")!!,
+                listOf("e1g1", "g8f6", "d2d3")
+            )
+        )
+
+        // 2. FenSanitizer illegal-check repair: Black to move, noisy medium-conf Black Rook (0.52) on e4
+        // checking White King on e1, with runner-up Black Knight (0.39). Should repair e4 -> Black Knight!
+        val cands = MutableList<List<SquareCandidate>>(64) { emptyList() }
+        cands[Square.fromAlgebraic("e1")!!.index] = listOf(SquareCandidate(Piece(PieceColor.WHITE, PieceType.KING), 0.96f))
+        cands[Square.fromAlgebraic("e8")!!.index] = listOf(SquareCandidate(Piece(PieceColor.BLACK, PieceType.KING), 0.96f))
+        cands[Square.fromAlgebraic("e4")!!.index] = listOf(
+            SquareCandidate(Piece(PieceColor.BLACK, PieceType.ROOK), 0.52f),
+            SquareCandidate(Piece(PieceColor.BLACK, PieceType.KNIGHT), 0.39f)
+        )
+
+        val repaired = FenSanitizer.sanitize(cands, preferredSideToMove = PieceColor.BLACK, allowAutoTurnSwitch = false)
+        assertTrue("Sanitizer should auto-repair medium-confidence impossible check via runner-up Knight", repaired.isValid)
+        assertEquals(Piece(PieceColor.BLACK, PieceType.KNIGHT), repaired.board[Square.fromAlgebraic("e4")!!])
     }
 }

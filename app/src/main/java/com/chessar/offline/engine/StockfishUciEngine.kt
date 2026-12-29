@@ -172,11 +172,20 @@ class StockfishUciEngine(
                     }
                 }
 
-                val bestScored = pvMap[1] ?: bestMoveUci?.let { ChessMove.fromUci(it)?.let { m -> ScoredMove(m) } }
-                val secondary = pvMap[2]?.takeIf { it.move != bestScored?.move }
+                val rawBest = pvMap[1] ?: bestMoveUci?.let { ChessMove.fromUci(it)?.let { m -> ScoredMove(m) } }
+                val bestScored = rawBest?.let {
+                    it.copy(frenchSan = ChessRules.formatFrenchSan(board, it.move))
+                }
+                val secondary = pvMap[2]
+                    ?.takeIf { it.move != bestScored?.move }
+                    ?.let { it.copy(frenchSan = ChessRules.formatFrenchSan(board, it.move)) }
 
+                val continuation = bestScored?.let { ChessRules.formatFrenchPv(board, it.pv, maxPlies = 4) } ?: ""
                 val movingPiece = bestScored?.let { board[it.move.from] }
-                val isCapture = bestScored?.let { board[it.move.to] != null } ?: false
+                val isCapture = bestScored?.let {
+                    board[it.move.to] != null ||
+                        (movingPiece?.type == com.chessar.offline.chess.PieceType.PAWN && it.move.from.file != it.move.to.file)
+                } ?: false
                 val isCheck = bestScored?.let {
                     val after = ChessRules.applyMove(board, it.move)
                     ChessRules.isInCheck(after, board.sideToMove.opposite())
@@ -187,6 +196,7 @@ class StockfishUciEngine(
                     sideToMove = board.sideToMove,
                     bestMove = bestScored,
                     secondaryMove = secondary,
+                    continuationFrench = continuation,
                     movingPiece = movingPiece,
                     isCapture = isCapture,
                     isCheck = isCheck

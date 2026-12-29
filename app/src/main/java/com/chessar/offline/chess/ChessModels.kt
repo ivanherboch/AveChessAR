@@ -9,13 +9,13 @@ enum class PieceColor(val fenChar: Char) {
     fun opposite(): PieceColor = if (this == WHITE) BLACK else WHITE
 }
 
-enum class PieceType(val fenUpper: Char, val value: Int) {
-    PAWN('P', 1),
-    KNIGHT('N', 3),
-    BISHOP('B', 3),
-    ROOK('R', 5),
-    QUEEN('Q', 9),
-    KING('K', 100);
+enum class PieceType(val fenUpper: Char, val frenchLetter: String, val value: Int) {
+    PAWN('P', "", 1),
+    KNIGHT('N', "C", 3),
+    BISHOP('B', "F", 3),
+    ROOK('R', "T", 5),
+    QUEEN('Q', "D", 9),
+    KING('K', "R", 100);
 
     companion object {
         fun fromFenChar(c: Char): Piece? {
@@ -64,6 +64,18 @@ data class Square(val file: Int, val rank: Int) {
 
     val algebraic: String get() = "${('a' + file)}${rank + 1}"
 
+    /** Rotates a square coordinate clockwise by [quarterTurns] * 90 degrees on the 8x8 grid. */
+    fun rotatedClockwise(quarterTurns: Int): Square {
+        val turns = ((quarterTurns % 4) + 4) % 4
+        return when (turns) {
+            0 -> this
+            1 -> Square(rank, 7 - file)
+            2 -> Square(7 - file, 7 - rank)
+            3 -> Square(7 - rank, file)
+            else -> this
+        }
+    }
+
     companion object {
         fun fromIndex(index: Int): Square = Square(index % 8, index / 8)
 
@@ -90,7 +102,10 @@ data class ChessMove(
         }
 
     val readableArrow: String
-        get() = "${from.algebraic.uppercase()} → ${to.algebraic.uppercase()}"
+        get() = buildString {
+            append("${from.algebraic.uppercase()} → ${to.algebraic.uppercase()}")
+            if (promotion != null) append("=${promotion.frenchLetter.ifEmpty { "D" }}")
+        }
 
     companion object {
         fun fromUci(uci: String): ChessMove? {
@@ -199,7 +214,8 @@ data class ScoredMove(
     val centipawns: Int? = null,
     val mateIn: Int? = null,
     val depth: Int = 0,
-    val pv: List<String> = emptyList()
+    val pv: List<String> = emptyList(),
+    val frenchSan: String = move.readableArrow
 ) {
     /** Compact evaluation string from White's standard perspective (+1.8, -2.4, M2, -M3). */
     fun formatEval(sideToMove: PieceColor): String {
@@ -245,6 +261,7 @@ data class EngineAnalysis(
     val sideToMove: PieceColor,
     val bestMove: ScoredMove?,
     val secondaryMove: ScoredMove? = null,
+    val continuationFrench: String = "",
     val movingPiece: Piece? = null,
     val isCapture: Boolean = false,
     val isCheck: Boolean = false

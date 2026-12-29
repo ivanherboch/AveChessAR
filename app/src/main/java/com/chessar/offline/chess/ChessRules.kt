@@ -267,6 +267,80 @@ object ChessRules {
         return null
     }
 
+    /**
+     * Formats a legal move into authentic French Standard Algebraic Notation (e.g. "Dh5+", "Cf3", "exd5", "O-O", "Te8#").
+     */
+    fun formatFrenchSan(board: BoardState, move: ChessMove): String {
+        val moving = board[move.from] ?: return move.readableArrow
+
+        // Castling
+        if (moving.type == PieceType.KING && abs(move.to.file - move.from.file) == 2) {
+            val base = if (move.to.file == 6) "O-O" else "O-O-O"
+            return base + checkSuffix(board, move)
+        }
+
+        val isEnPassant = moving.type == PieceType.PAWN && move.from.file != move.to.file && board[move.to] == null
+        val isCapture = board[move.to] != null || isEnPassant
+
+        val sb = StringBuilder()
+        if (moving.type == PieceType.PAWN) {
+            if (isCapture) {
+                sb.append('a' + move.from.file).append('x')
+            }
+            sb.append(move.to.algebraic)
+            if (move.promotion != null) {
+                sb.append('=').append(move.promotion.frenchLetter.ifEmpty { "D" })
+            }
+        } else {
+            sb.append(moving.type.frenchLetter)
+            // Disambiguate if another piece of same color & type can reach move.to
+            val ambiguous = generateLegalMoves(board).filter {
+                it.to == move.to && it.from != move.from && board[it.from] == moving
+            }
+            if (ambiguous.isNotEmpty()) {
+                val sameFile = ambiguous.any { it.from.file == move.from.file }
+                val sameRank = ambiguous.any { it.from.rank == move.from.rank }
+                if (!sameFile) {
+                    sb.append('a' + move.from.file)
+                } else if (!sameRank) {
+                    sb.append(move.from.rank + 1)
+                } else {
+                    sb.append(move.from.algebraic)
+                }
+            }
+            if (isCapture) sb.append('x')
+            sb.append(move.to.algebraic)
+        }
+
+        sb.append(checkSuffix(board, move))
+        return sb.toString()
+    }
+
+    /** Formats the upcoming continuation moves (after the first move) into a concise French SAN string. */
+    fun formatFrenchPv(board: BoardState, pvUci: List<String>, maxPlies: Int = 4): String {
+        if (pvUci.size <= 1) return ""
+        var cur = board
+        val first = ChessMove.fromUci(pvUci[0]) ?: return ""
+        cur = applyMove(cur, first)
+
+        val parts = ArrayList<String>(maxPlies - 1)
+        val limit = minOf(pvUci.size, maxPlies)
+        for (i in 1 until limit) {
+            val m = ChessMove.fromUci(pvUci[i]) ?: break
+            if (cur[m.from] == null) break
+            parts.add(formatFrenchSan(cur, m))
+            cur = applyMove(cur, m)
+        }
+        return parts.joinToString(" → ")
+    }
+
+    private fun checkSuffix(board: BoardState, move: ChessMove): String {
+        val after = applyMove(board, move)
+        if (!isInCheck(after, after.sideToMove)) return ""
+        val replies = generateLegalMoves(after)
+        return if (replies.isEmpty()) "#" else "+"
+    }
+
     private fun generatePawnMoves(
         board: BoardState,
         from: Square,

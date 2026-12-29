@@ -8,6 +8,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -45,11 +46,13 @@ import kotlin.math.max
 import kotlin.math.sin
 
 /**
- * Clean 60 FPS Augmented Reality overlay:
- * - Subtle outer border around the detected chessboard (full grid only during manual corner calibration)
- * - When the real board is empty: renders 32 depth-sorted 3D virtual chess pieces standing on the real squares!
- * - Ground halos on departure & arrival squares (Z = 0)
- * - Crisp 3D parabolic arrow arcing over pieces (Z > 0) with cast shadow (Z = 0) + floating label ("D1 → H5")
+ * 60 FPS Augmented Reality overlay (AveChessAR v2.0):
+ * - Interactive Touch-to-Play on empty physical chessboards via inverse homography (`imageToSquare`),
+ *   showing gold selection halo + glowing 3D perspective legal-move target rings!
+ * - Sculpted 3D virtual chess pieces depth-sorted back-to-front on empty boards.
+ * - Optional cyan 3D alternative move arc (`MultiPV = 2`) + primary Stockfish 3D parabolic move arc
+ *   with French SAN badge (e.g. "Dh5+ (D1 → H5)").
+ * - 100%-opaque 3D cranium-fitted crimson AR hats on every detected human.
  */
 @Composable
 fun ArChessOverlay(
@@ -57,11 +60,16 @@ fun ArChessOverlay(
     frameWidth: Int,
     frameHeight: Int,
     analysis: EngineAnalysis?,
+    showAlternativeMove: Boolean,
     isSimulatedBoard: Boolean,
     simulatedBoard: BoardState?,
+    lastSimulatedMove: ChessMove?,
+    selectedVirtualSquare: Square?,
+    legalTargetsForSelected: List<Square>,
     detectedHeads: List<DetectedHead>,
     isManualCalibrationMode: Boolean,
     onManualCornerDrag: (Int, Point2D) -> Unit,
+    onVirtualSquareTap: (Square) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "ar_pulse")
@@ -109,11 +117,30 @@ fun ArChessOverlay(
                     }
                 )
             }
+            .pointerInput(isSimulatedBoard, isManualCalibrationMode, corners, frameWidth, frameHeight) {
+                if (!isSimulatedBoard || isManualCalibrationMode || corners == null || frameWidth <= 1 || frameHeight <= 1) {
+                    return@pointerInput
+                }
+                detectTapGestures { tapOffset ->
+                    val mapper = PreviewCoordinateMapper(frameWidth, frameHeight, size.width.toFloat(), size.height.toFloat())
+                    val screenCorners = BoardCorners(
+                        a8 = mapper.imageToScreenPoint(corners.a8),
+                        h8 = mapper.imageToScreenPoint(corners.h8),
+                        h1 = mapper.imageToScreenPoint(corners.h1),
+                        a1 = mapper.imageToScreenPoint(corners.a1)
+                    )
+                    val proj = BoardProjection.fromCorners(screenCorners, size.width, size.height) ?: return@detectTapGestures
+                    val tappedSq = proj.imageToSquare(tapOffset.x, tapOffset.y)
+                    if (tappedSq != null) {
+                        onVirtualSquareTap(tappedSq)
+                    }
+                }
+            }
     ) {
         if (frameWidth <= 1 || frameHeight <= 1) return@Canvas
         val mapper = PreviewCoordinateMapper(frameWidth, frameHeight, size.width, size.height)
 
-        // 0. Fun AR Red Hats on every detected human head (works with or without a chessboard in view!)
+        // 0. 3D Crimson AR Hats on every detected human head
         for (head in detectedHeads) {
             drawRedArHat(head, mapper)
         }
@@ -144,21 +171,53 @@ fun ArChessOverlay(
             drawBoardOuterBorder(screenCorners, isSimulatedBoard)
         }
 
-        // 2. Ground halos (underneath virtual pieces & arrow)
+        // 2. Last simulated move & interactive touch selection / legal targets on empty board
+        if (isSimulatedBoard) {
+            if (lastSimulatedMove != null) {
+                drawSquareHalo(projection, lastSimulatedMove.from, Color(0xFFF59E0B).copy(alpha = 0.65f), fillAlpha = 0.16f)
+                drawSquareHalo(projection, lastSimulatedMove.to, Color(0xFFF59E0B).copy(alpha = 0.80f), fillAlpha = 0.20f)
+            }
+            if (selectedVirtualSquare != null) {
+                drawSquareHalo(projection, selectedVirtualSquare, Color(0xFFFBBF24), fillAlpha = 0.42f)
+            }
+            for (targetSq in legalTargetsForSelected) {
+                val isCaptureTarget = simulatedBoard?.get(targetSq) != null
+                drawLegalTargetIndicator(projection, targetSq, isCaptureTarget)
+            }
+        }
+
+        // 3. Primary Stockfish departure & arrival halos
         val best = analysis?.bestMove
         val accentColor = if (best?.mateIn != null) Color(0xFFF59E0B) else Color(0xFF22C55E)
-        if (best != null) {
+        if (best != null && selectedVirtualSquare == null) {
             drawSquareHalo(projection, best.move.from, Color(0xFF38BDF8))
             drawSquareHalo(projection, best.move.to, accentColor)
         }
 
-        // 3. Fun mode: 3D virtual chess pieces standing on the real empty board (depth-sorted back-to-front)
+        // 4. Sculpted 3D virtual chess pieces on empty physical board (depth-sorted back-to-front)
         if (isSimulatedBoard && simulatedBoard != null) {
-            drawSimulated3DPieces(projection, simulatedBoard)
+            drawSimulated3DPieces(projection, simulatedBoard, selectedVirtualSquare)
         }
 
-        // 4. Primary Stockfish recommended 3D move arrow
-        if (best != null) {
+        // 5. Optional 2nd-best move (MultiPV = 2) as sleek cyan 3D arc
+        val secondary = analysis?.secondaryMove
+        if (showAlternativeMove && secondary != null && selectedVirtualSquare == null) {
+            draw3DMoveArc(
+                projection = projection,
+                move = secondary.move,
+                primaryColor = Color(0xFF38BDF8),
+                glowColor = Color(0xFF0284C7).copy(alpha = 0.25f),
+                peakHeight = if (isSimulatedBoard) 1.15f else 0.95f,
+                strokeWidth = 7.5f,
+                pulsePhase = null
+            )
+            val (sx, sy) = projection.squareCenterBoard(secondary.move.to)
+            val secAnchor = projection.project3D(sx, sy, 0.85f)
+            drawFloatingBadge("2e: ${secondary.frenchSan}", secAnchor.x, secAnchor.y, Color(0xFF38BDF8))
+        }
+
+        // 6. Primary Stockfish recommended 3D move arrow
+        if (best != null && selectedVirtualSquare == null) {
             draw3DMoveArc(
                 projection = projection,
                 move = best.move,
@@ -172,17 +231,38 @@ fun ArChessOverlay(
             val (tx, ty) = projection.squareCenterBoard(best.move.to)
             val badgeAnchor = projection.project3D(tx, ty, if (isSimulatedBoard) 1.65f else 1.35f)
             val badgeText = buildString {
+                append(best.frenchSan)
+                append("  (")
                 append(best.move.readableArrow)
-                if (best.mateIn != null) append("  MAT")
-                else if (analysis.isCheck) append("  +")
+                append(")")
             }
             drawFloatingBadge(badgeText, badgeAnchor.x, badgeAnchor.y, accentColor)
         }
     }
 }
 
+private fun DrawScope.drawLegalTargetIndicator(
+    projection: BoardProjection,
+    square: Square,
+    isCapture: Boolean
+) {
+    if (isCapture) {
+        drawSquareHalo(projection, square, Color(0xFFEF4444), fillAlpha = 0.28f)
+    } else {
+        val (bx, by) = projection.squareCenterBoard(square)
+        val center = projection.projectFlat(bx, by)
+        val quad = projection.squareQuad(square)
+        val sqW = hypot((quad[1].x - quad[0].x).toDouble(), (quad[1].y - quad[0].y).toDouble()).toFloat()
+        val r = (sqW * 0.18f).coerceIn(7f, 22f)
+        drawCircle(Color(0xFF38BDF8).copy(alpha = 0.35f), radius = r * 1.55f, center = Offset(center.x, center.y))
+        drawCircle(Color(0xFF38BDF8), radius = r, center = Offset(center.x, center.y))
+        drawCircle(Color.White, radius = r * 0.42f, center = Offset(center.x, center.y))
+    }
+}
+
 private data class VirtualPieceRenderItem(
     val piece: Piece,
+    val isSelected: Boolean,
     val basePt: Point2D,
     val topPt: Point2D,
     val crownPt: Point2D,
@@ -190,46 +270,49 @@ private data class VirtualPieceRenderItem(
     val radiusY: Float
 )
 
-/**
- * Renders all pieces on an empty physical chessboard as 3D perspective tokens with ground shadow,
- * extruded pedestal cylinder, and floating chess emblem, depth-sorted from back to front.
- */
-private fun DrawScope.drawSimulated3DPieces(projection: BoardProjection, board: BoardState) {
+private fun DrawScope.drawSimulated3DPieces(
+    projection: BoardProjection,
+    board: BoardState,
+    selectedSquare: Square?
+) {
     val items = ArrayList<VirtualPieceRenderItem>(32)
 
     for (idx in 0 until 64) {
         val piece = board.squares[idx] ?: continue
         val sq = Square.fromIndex(idx)
+        val isSel = sq == selectedSquare
         val (bx, by) = projection.squareCenterBoard(sq)
         val quad = projection.squareQuad(sq)
         val sqWidth = hypot((quad[1].x - quad[0].x).toDouble(), (quad[1].y - quad[0].y).toDouble()).toFloat()
         val sqHeight = hypot((quad[3].x - quad[0].x).toDouble(), (quad[3].y - quad[0].y).toDouble()).toFloat()
 
+        val liftZ = if (isSel) 0.25f else 0f
         val pieceHeightZ = when (piece.type) {
-            PieceType.KING -> 0.85f
-            PieceType.QUEEN -> 0.78f
-            PieceType.BISHOP -> 0.68f
-            PieceType.ROOK, PieceType.KNIGHT -> 0.60f
-            PieceType.PAWN -> 0.45f
-        }
+            PieceType.KING -> 0.88f
+            PieceType.QUEEN -> 0.80f
+            PieceType.BISHOP -> 0.70f
+            PieceType.ROOK, PieceType.KNIGHT -> 0.62f
+            PieceType.PAWN -> 0.46f
+        } + liftZ
 
         val basePt = projection.projectFlat(bx, by)
-        val topPt = projection.project3D(bx, by, 0.22f)
+        val pedestalBasePt = if (isSel) projection.project3D(bx, by, liftZ) else basePt
+        val topPt = projection.project3D(bx, by, 0.25f + liftZ)
         val crownPt = projection.project3D(bx, by, pieceHeightZ)
 
         items.add(
             VirtualPieceRenderItem(
                 piece = piece,
-                basePt = basePt,
+                isSelected = isSel,
+                basePt = pedestalBasePt,
                 topPt = topPt,
                 crownPt = crownPt,
-                radiusX = (sqWidth * 0.34f).coerceIn(10f, 54f),
+                radiusX = (sqWidth * 0.35f).coerceIn(10f, 54f),
                 radiusY = (sqHeight * 0.22f).coerceIn(6f, 34f)
             )
         )
     }
 
-    // Painter's algorithm: draw farthest (smallest screen Y) pieces first
     items.sortBy { it.basePt.y }
 
     val textPaint = android.graphics.Paint().apply {
@@ -243,63 +326,65 @@ private fun DrawScope.drawSimulated3DPieces(projection: BoardProjection, board: 
         val rx = item.radiusX
         val ry = item.radiusY
 
-        // 1. Soft ground shadow on Z = 0
+        // 1. Soft ground shadow
         drawOval(
             color = Color.Black.copy(alpha = 0.42f),
             topLeft = Offset(item.basePt.x - rx * 1.12f, item.basePt.y - ry * 0.9f),
             size = Size(rx * 2.24f, ry * 1.95f)
         )
 
-        // 2. Extruded 3D cylindrical pedestal side
+        // 2. Tapered 3D column pedestal
         val sideColor = if (isWhite) Color(0xFFCBD5E1) else Color(0xFF1E293B)
         val topColor = if (isWhite) Color(0xFFF8FAFC) else Color(0xFF334155)
-        val rimColor = if (isWhite) Color(0xFF94A3B8) else Color(0xFFF59E0B)
+        val rimColor = when {
+            item.isSelected -> Color(0xFFFBBF24)
+            isWhite -> Color(0xFF94A3B8)
+            else -> Color(0xFFF59E0B)
+        }
 
+        val topRx = rx * 0.84f
+        val topRy = ry * 0.84f
         val bodyPath = Path().apply {
             moveTo(item.basePt.x - rx, item.basePt.y)
-            lineTo(item.topPt.x - rx, item.topPt.y)
-            lineTo(item.topPt.x + rx, item.topPt.y)
+            lineTo(item.topPt.x - topRx, item.topPt.y)
+            lineTo(item.topPt.x + topRx, item.topPt.y)
             lineTo(item.basePt.x + rx, item.basePt.y)
             close()
         }
         drawPath(bodyPath, color = sideColor)
 
-        // Base ellipse
         drawOval(
             color = sideColor,
             topLeft = Offset(item.basePt.x - rx, item.basePt.y - ry),
             size = Size(rx * 2f, ry * 2f)
         )
-
-        // Top cap ellipse
         drawOval(
             color = topColor,
-            topLeft = Offset(item.topPt.x - rx, item.topPt.y - ry),
-            size = Size(rx * 2f, ry * 2f)
+            topLeft = Offset(item.topPt.x - topRx, item.topPt.y - topRy),
+            size = Size(topRx * 2f, topRy * 2f)
         )
         drawOval(
             color = rimColor,
-            topLeft = Offset(item.topPt.x - rx, item.topPt.y - ry),
-            size = Size(rx * 2f, ry * 2f),
-            style = Stroke(width = 2.2f)
+            topLeft = Offset(item.topPt.x - topRx, item.topPt.y - topRy),
+            size = Size(topRx * 2f, topRy * 2f),
+            style = Stroke(width = if (item.isSelected) 3.2f else 2.2f)
         )
 
-        // 3. Standing holographic chess piece glyph at Z = pieceHeightZ
-        val badgeRadius = (rx * 0.88f).coerceIn(11f, 36f)
+        // 3. Standing chess piece emblem at Z = pieceHeightZ
+        val badgeRadius = (rx * 0.90f).coerceIn(11f, 36f)
         val cx = item.crownPt.x
         val cy = item.crownPt.y
 
-        // Subtle vertical stem connecting pedestal to standing emblem
         drawLine(
-            color = rimColor.copy(alpha = 0.55f),
+            color = rimColor.copy(alpha = 0.65f),
             start = Offset(item.topPt.x, item.topPt.y),
-            end = Offset(cx, cy + badgeRadius * 0.6f),
-            strokeWidth = 3f,
+            end = Offset(cx, cy + badgeRadius * 0.58f),
+            strokeWidth = 3.5f,
             cap = StrokeCap.Round
         )
 
         drawCircle(
-            color = if (isWhite) Color(0xF2F8FAFC) else Color(0xF20F172A),
+            color = if (isWhite) Color(0xFFF8FAFC) else Color(0xFF0F172A),
             radius = badgeRadius,
             center = Offset(cx, cy)
         )
@@ -307,11 +392,11 @@ private fun DrawScope.drawSimulated3DPieces(projection: BoardProjection, board: 
             color = rimColor,
             radius = badgeRadius,
             center = Offset(cx, cy),
-            style = Stroke(width = 2.4f)
+            style = Stroke(width = if (item.isSelected) 3.5f else 2.4f)
         )
 
         textPaint.color = if (isWhite) android.graphics.Color.rgb(15, 23, 42) else android.graphics.Color.rgb(254, 243, 199)
-        textPaint.textSize = badgeRadius * 1.45f
+        textPaint.textSize = badgeRadius * 1.48f
         val fm = textPaint.fontMetrics
         val baselineY = cy - (fm.ascent + fm.descent) * 0.5f
         drawContext.canvas.nativeCanvas.drawText(item.piece.unicodeSymbol, cx, baselineY, textPaint)
@@ -357,7 +442,12 @@ private fun DrawScope.drawPerspectiveGrid(projection: BoardProjection) {
     }
 }
 
-private fun DrawScope.drawSquareHalo(projection: BoardProjection, square: Square, color: Color) {
+private fun DrawScope.drawSquareHalo(
+    projection: BoardProjection,
+    square: Square,
+    color: Color,
+    fillAlpha: Float = 0.28f
+) {
     val quad = projection.squareQuad(square)
     val path = Path().apply {
         moveTo(quad[0].x, quad[0].y)
@@ -366,7 +456,7 @@ private fun DrawScope.drawSquareHalo(projection: BoardProjection, square: Square
         lineTo(quad[3].x, quad[3].y)
         close()
     }
-    drawPath(path, color = color.copy(alpha = 0.28f))
+    drawPath(path, color = color.copy(alpha = fillAlpha))
     drawPath(path, color = color.copy(alpha = 0.90f), style = Stroke(width = 4.5f, join = StrokeJoin.Round))
 }
 
@@ -377,13 +467,12 @@ private fun DrawScope.draw3DMoveArc(
     glowColor: Color,
     peakHeight: Float,
     strokeWidth: Float,
-    pulsePhase: Float
+    pulsePhase: Float?
 ) {
     val (fx, fy) = projection.squareCenterBoard(move.from)
     val (tx, ty) = projection.squareCenterBoard(move.to)
     val steps = 28
 
-    // Ground cast shadow (Z = 0)
     val shadowPath = Path()
     for (i in 0..steps) {
         val t = i.toFloat() / steps
@@ -396,7 +485,6 @@ private fun DrawScope.draw3DMoveArc(
         style = Stroke(width = strokeWidth * 0.9f, cap = StrokeCap.Round)
     )
 
-    // 3D Parabolic elevated arc
     val arcPoints = ArrayList<Offset>(steps + 1)
     for (i in 0..steps) {
         val t = i.toFloat() / steps
@@ -430,15 +518,15 @@ private fun DrawScope.draw3DMoveArc(
         style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
     )
 
-    // Animated directional pulse
-    val bx = fx + (tx - fx) * pulsePhase
-    val by = fy + (ty - fy) * pulsePhase
-    val bz = 4f * peakHeight * pulsePhase * (1f - pulsePhase)
-    val pulsePt = projection.project3D(bx, by, bz)
-    drawCircle(Color.White.copy(alpha = 0.45f), radius = strokeWidth * 1.4f, center = Offset(pulsePt.x, pulsePt.y))
-    drawCircle(Color.White, radius = strokeWidth * 0.65f, center = Offset(pulsePt.x, pulsePt.y))
+    if (pulsePhase != null) {
+        val bx = fx + (tx - fx) * pulsePhase
+        val by = fy + (ty - fy) * pulsePhase
+        val bz = 4f * peakHeight * pulsePhase * (1f - pulsePhase)
+        val pulsePt = projection.project3D(bx, by, bz)
+        drawCircle(Color.White.copy(alpha = 0.45f), radius = strokeWidth * 1.4f, center = Offset(pulsePt.x, pulsePt.y))
+        drawCircle(Color.White, radius = strokeWidth * 0.65f, center = Offset(pulsePt.x, pulsePt.y))
+    }
 
-    // Arrowhead
     val tip = arcPoints.last()
     val prev = arcPoints[max(0, arcPoints.size - 3)]
     val angle = atan2(tip.y - prev.y, tip.x - prev.x)
@@ -459,23 +547,23 @@ private fun DrawScope.draw3DMoveArc(
 private fun DrawScope.drawFloatingBadge(text: String, x: Float, y: Float, accent: Color) {
     val paintText = android.graphics.Paint().apply {
         color = android.graphics.Color.WHITE
-        textSize = 36f
+        textSize = 34f
         isFakeBoldText = true
         isAntiAlias = true
         textAlign = android.graphics.Paint.Align.CENTER
     }
     val textWidth = paintText.measureText(text)
-    val padH = 24f
-    val padV = 14f
+    val padH = 22f
+    val padV = 13f
     val rect = android.graphics.RectF(
         x - textWidth * 0.5f - padH,
-        y - 36f - padV,
+        y - 34f - padV,
         x + textWidth * 0.5f + padH,
         y + padV
     )
 
     val bgPaint = android.graphics.Paint().apply {
-        color = android.graphics.Color.argb(225, 15, 23, 42)
+        color = android.graphics.Color.argb(228, 15, 23, 42)
         isAntiAlias = true
     }
     val borderPaint = android.graphics.Paint().apply {
@@ -517,14 +605,12 @@ private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinate
         val cx = pivot.x
         val by = pivot.y
 
-        // 1. Subtle forehead contact shadow tucked tightly under the front brim
         drawOval(
             color = Color.Black.copy(alpha = 0.32f),
             topLeft = Offset(cx - brimW * 0.44f, by - brimH * 0.02f),
             size = Size(brimW * 0.88f, brimH * 0.62f)
         )
 
-        // 2. Solid opaque curved crimson brim (underside + top lip)
         drawOval(
             color = Color(0xFF6B0F0F),
             topLeft = Offset(cx - brimW * 0.5f, by - brimH * 0.42f),
@@ -540,7 +626,6 @@ private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinate
             size = Size(brimW, brimH * 0.94f)
         )
 
-        // 3. Solid opaque sculpted crimson crown sitting cleanly OVER the back of the brim
         val crownPath = Path().apply {
             moveTo(cx - crownW * 0.52f, by - brimH * 0.04f)
             cubicTo(
@@ -571,7 +656,6 @@ private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinate
             style = Stroke(width = 2.5f, join = StrokeJoin.Round)
         )
 
-        // 4. Solid dark ribbon band + gold buckle accent
         val bandH = (crownH * 0.18f).coerceAtLeast(8f)
         val bandTop = by - bandH - brimH * 0.01f
         val bandPath = Path().apply {
@@ -593,7 +677,6 @@ private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinate
             style = Stroke(width = 3.2f)
         )
 
-        // 5. Subtle highlight on the left side of the crown
         val shinePath = Path().apply {
             moveTo(cx - crownW * 0.30f, by - crownH * 0.78f)
             quadraticTo(cx - crownW * 0.35f, by - crownH * 0.50f, cx - crownW * 0.30f, by - crownH * 0.28f)

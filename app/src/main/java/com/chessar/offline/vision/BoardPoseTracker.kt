@@ -33,11 +33,12 @@ data class PoseDetectionResult(
 )
 
 /**
- * High-precision 60 FPS chessboard corner tracker combining:
- * 1. YOLO11s-pose FP16 ONNX model (chessboard_pose.onnx) with keypoint visibility & outlier jump rejection.
- * 2. OpenCV `findChessboardCornersSB` fallback for completely EMPTY chessboards (sub-pixel 7x7 inner grid
- *    extrapolated to 8x8 outer corners + automatic light/dark square parity orientation check).
- * 3. OpenCV Lucas-Kanade pyramidal optical flow + RANSAC homography between keyframes + 1-Euro smoothing.
+ * Thread-safe, zero-drift 60 FPS chessboard corner tracker combining:
+ * 1. YOLO11s-pose FP16 ONNX model (chessboard_pose.onnx) running lock-free on a worker thread,
+ *    followed by **forward optical-flow propagation** (`keyframeGray -> latestGray`) so async AI
+ *    results fuse seamlessly into 60 FPS tracking with ZERO backward snap or native Mat race!
+ * 2. OpenCV `findChessboardCornersSB` sub-pixel fallback for completely empty chessboards.
+ * 3. OpenCV Lucas-Kanade pyramidal optical flow + RANSAC homography + 1-Euro jitter filter.
  */
 class BoardPoseTracker(
     context: Context,
@@ -46,8 +47,9 @@ class BoardPoseTracker(
 
     private val session: OrtSession
     private val inputName: String
-    private val smoother = CornersSmoother()
 
+    private val poseLock = Any()
+    private val smoother = CornersSmoother()
     private var prevGray: Mat? = null
     private var prevCorners: BoardCorners? = null
     private var pendingJumpCorners: BoardCorners? = null
@@ -69,12 +71,13 @@ class BoardPoseTracker(
     }
 
     /**
-     * Detects the 4 semantic chessboard corners using YOLO11s-pose FP16, with automatic fallback
-     * to OpenCV `findChessboardCornersSB` when the board is empty and YOLO confidence is low.
+     * Runs YOLO11s-pose (or OpenCV empty-board fallback) WITHOUT holding [poseLock] during heavy
+     * inference, then forward-warps the detected corners from [keyframeGray] to the latest camera
+     * frame under [poseLock] so there is zero lag jump and zero native Mat concurrency hazard.
      */
     fun detectCornersWithAi(
         frameBitmap: Bitmap,
-        currentGray: Mat,
+        keyframeGray: Mat,
         timestampSec: Double
     ): PoseDetectionResult? {
         val (tensor, scale, padX, padY) = preprocessLetterbox(frameBitmap)
@@ -95,6 +98,10 @@ class BoardPoseTracker(
             }
         }
 
+        var detectedCorners: BoardCorners? = null
+        var detectedConf = 0f
+        var fromEmptyFallback = false
+
         if (bestIdx >= 0) {
             var allVisible = true
             fun extractKpt(k: Int): Point2D {
@@ -112,40 +119,153 @@ class BoardPoseTracker(
                 a8 = extractKpt(2),
                 h8 = extractKpt(3)
             )
-
             if (allVisible && isValidBoardQuad(rawCorners, frameBitmap.width, frameBitmap.height)) {
-                val accepted = applyOutlierGuard(rawCorners)
-                if (accepted != null) {
-                    val smoothed = smoother.smooth(accepted, timestampSec)
-                    prevCorners = smoothed
-                    lastConfidence = bestScore
-                    return PoseDetectionResult(smoothed, bestScore, fromOpticalFlow = false)
-                }
+                detectedCorners = rawCorners
+                detectedConf = bestScore
             }
         }
 
-        // Fallback: OpenCV sub-pixel 7x7 inner-corner detector (ideal for completely empty chessboards)
-        val emptyBoard = detectEmptyBoardWithOpenCv(currentGray)
-        if (emptyBoard != null && isValidBoardQuad(emptyBoard, frameBitmap.width, frameBitmap.height)) {
-            val parityFixed = fixParityOrientation(emptyBoard, currentGray)
-            val smoothed = smoother.smooth(parityFixed, timestampSec)
-            prevCorners = smoothed
-            lastConfidence = 0.90f
-            return PoseDetectionResult(
-                corners = smoothed,
-                confidence = 0.90f,
-                fromOpticalFlow = false,
-                fromEmptyBoardFallback = true
-            )
+        if (detectedCorners == null) {
+            val emptyBoard = detectEmptyBoardWithOpenCv(keyframeGray)
+            if (emptyBoard != null && isValidBoardQuad(emptyBoard, frameBitmap.width, frameBitmap.height)) {
+                detectedCorners = fixParityOrientation(emptyBoard, keyframeGray)
+                detectedConf = 0.90f
+                fromEmptyFallback = true
+            }
         }
 
-        return null
+        val baseCorners = detectedCorners ?: return null
+
+        // Thread-safe fusion: forward-propagate baseCorners from keyframeGray to latest prevGray!
+        synchronized(poseLock) {
+            val latestGray = prevGray
+            val compensated = if (latestGray != null && latestGray.size() == keyframeGray.size()) {
+                warpCornersBetweenFrames(baseCorners, keyframeGray, latestGray) ?: baseCorners
+            } else {
+                updatePrevGrayLocked(keyframeGray)
+                baseCorners
+            }
+
+            if (!isValidBoardQuad(compensated, frameBitmap.width, frameBitmap.height)) return null
+            val accepted = applyOutlierGuardLocked(compensated) ?: return null
+            val nowSec = System.currentTimeMillis() / 1000.0
+            val smoothed = smoother.smooth(accepted, maxOf(timestampSec, nowSec))
+            prevCorners = smoothed
+            lastConfidence = detectedConf
+            return PoseDetectionResult(
+                corners = smoothed,
+                confidence = detectedConf,
+                fromOpticalFlow = false,
+                fromEmptyBoardFallback = fromEmptyFallback
+            )
+        }
     }
 
     /**
-     * Sub-pixel OpenCV detector for empty chessboards: finds the 7x7 inner intersections on a downscaled
-     * grayscale frame and extrapolates outward by 1 square to recover the 4 outer corners of the 8x8 board.
+     * Thread-safe 60 FPS optical flow update from [prevGray] to [currentGray].
      */
+    fun trackWithOpticalFlow(currentGray: Mat, timestampSec: Double): PoseDetectionResult? {
+        synchronized(poseLock) {
+            val pGray = prevGray
+            val pCorners = prevCorners
+            if (pGray == null || pCorners == null || pGray.size() != currentGray.size()) {
+                updatePrevGrayLocked(currentGray)
+                return null
+            }
+
+            val updated = warpCornersBetweenFrames(pCorners, pGray, currentGray)
+            updatePrevGrayLocked(currentGray)
+
+            if (updated == null || !isValidBoardQuad(updated, currentGray.cols(), currentGray.rows())) {
+                return null
+            }
+
+            val smoothed = smoother.smooth(updated, timestampSec)
+            prevCorners = smoothed
+            return PoseDetectionResult(smoothed, lastConfidence, fromOpticalFlow = true)
+        }
+    }
+
+    /**
+     * Computes Lucas-Kanade optical flow on a 5x5 interior board grid from [fromGray] to [toGray]
+     * and warps [corners] through the resulting RANSAC homography.
+     */
+    private fun warpCornersBetweenFrames(
+        corners: BoardCorners,
+        fromGray: Mat,
+        toGray: Mat
+    ): BoardCorners? {
+        val proj = BoardProjection.fromCorners(corners, fromGray.cols(), fromGray.rows()) ?: return null
+
+        val gridPoints = ArrayList<Point>(25)
+        for (gy in 0..4) {
+            for (gx in 0..4) {
+                val p = proj.projectFlat(0.5f + gx * 1.75f, 0.5f + gy * 1.75f)
+                gridPoints.add(Point(p.x.toDouble(), p.y.toDouble()))
+            }
+        }
+
+        val prevPts = MatOfPoint2f(*gridPoints.toTypedArray())
+        val nextPts = MatOfPoint2f()
+        val status = MatOfByte()
+        val err = MatOfFloat()
+
+        Video.calcOpticalFlowPyrLK(
+            fromGray,
+            toGray,
+            prevPts,
+            nextPts,
+            status,
+            err,
+            Size(21.0, 21.0),
+            3,
+            TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 20, 0.03)
+        )
+
+        val statusArr = status.toArray()
+        val prevArr = prevPts.toArray()
+        val nextArr = nextPts.toArray()
+        val goodPrev = ArrayList<Point>()
+        val goodNext = ArrayList<Point>()
+        for (i in statusArr.indices) {
+            if (statusArr[i].toInt() == 1) {
+                goodPrev.add(prevArr[i])
+                goodNext.add(nextArr[i])
+            }
+        }
+
+        prevPts.release(); nextPts.release(); status.release(); err.release()
+        if (goodPrev.size < 8) return null
+
+        val srcMat = MatOfPoint2f(*goodPrev.toTypedArray())
+        val dstMat = MatOfPoint2f(*goodNext.toTypedArray())
+        val deltaH = Calib3d.findHomography(srcMat, dstMat, Calib3d.RANSAC, 4.0)
+        srcMat.release(); dstMat.release()
+
+        if (deltaH.empty() || deltaH.rows() != 3 || deltaH.cols() != 3) {
+            deltaH.release()
+            return null
+        }
+
+        val hArr = DoubleArray(9)
+        deltaH.get(0, 0, hArr)
+        deltaH.release()
+
+        fun warpPt(p: Point2D): Point2D {
+            val x = hArr[0] * p.x + hArr[1] * p.y + hArr[2]
+            val y = hArr[3] * p.x + hArr[4] * p.y + hArr[5]
+            val w = hArr[6] * p.x + hArr[7] * p.y + hArr[8]
+            return if (kotlin.math.abs(w) > 1e-6) Point2D((x / w).toFloat(), (y / w).toFloat()) else p
+        }
+
+        return BoardCorners(
+            a8 = warpPt(corners.a8),
+            h8 = warpPt(corners.h8),
+            h1 = warpPt(corners.h1),
+            a1 = warpPt(corners.a1)
+        )
+    }
+
     private fun detectEmptyBoardWithOpenCv(gray: Mat): BoardCorners? {
         val maxDim = 480.0
         val scale = min(1.0, maxDim / maxOf(gray.cols(), gray.rows()).toDouble())
@@ -185,33 +305,19 @@ class BoardPoseTracker(
             return Point2D((p.x * invScale).toFloat(), (p.y * invScale).toFloat())
         }
 
-        // Extrapolate the 4 outer board corners from the 7x7 inner intersections
         fun extrap(outer: Point2D, inner: Point2D): Point2D =
             Point2D(2f * outer.x - inner.x, 2f * outer.y - inner.y)
 
-        val c00 = extrap(pt(0, 0), pt(1, 1))
-        val c06 = extrap(pt(0, 6), pt(1, 5))
-        val c66 = extrap(pt(6, 6), pt(5, 5))
-        val c60 = extrap(pt(6, 0), pt(5, 1))
-
-        // Order clockwise starting from top-left (smallest x + y)
-        val raw = listOf(c00, c06, c66, c60)
-        val cx = raw.map { it.x }.average().toFloat()
-        val cy = raw.map { it.y }.average().toFloat()
-        val cw = raw.sortedBy { kotlin.math.atan2((it.y - cy).toDouble(), (it.x - cx).toDouble()) }
-        val tlIdx = cw.indices.minByOrNull { cw[it].x + cw[it].y } ?: 0
-        return BoardCorners(
-            a8 = cw[tlIdx],
-            h8 = cw[(tlIdx + 1) % 4],
-            h1 = cw[(tlIdx + 2) % 4],
-            a1 = cw[(tlIdx + 3) % 4]
+        return BoardCorners.fromUnorderedQuad(
+            listOf(
+                extrap(pt(0, 0), pt(1, 1)),
+                extrap(pt(0, 6), pt(1, 5)),
+                extrap(pt(6, 6), pt(5, 5)),
+                extrap(pt(6, 0), pt(5, 1))
+            )
         )
     }
 
-    /**
-     * Enforces the standard chessboard parity rule ("white square on the right"):
-     * a8 and h1 must be LIGHT squares, a1 and h8 must be DARK squares.
-     */
     private fun fixParityOrientation(corners: BoardCorners, gray: Mat): BoardCorners {
         val proj = BoardProjection.fromCorners(corners, gray.cols(), gray.rows()) ?: return corners
         var lightSum = 0.0
@@ -237,32 +343,34 @@ class BoardPoseTracker(
         if (lightCnt == 0 || darkCnt == 0) return corners
         val lightMean = lightSum / lightCnt
         val darkMean = darkSum / darkCnt
-        // If expected dark squares are clearly brighter than expected light squares, rotate 90 degrees
         return if (darkMean - lightMean > 15.0) corners.rotated(1) else corners
     }
 
-    /** Rejects single-frame AI outlier jumps (> 18% of board diagonal); accepts if confirmed on 2 frames. */
-    private fun applyOutlierGuard(candidate: BoardCorners): BoardCorners? {
+    private fun applyOutlierGuardLocked(candidate: BoardCorners): BoardCorners? {
         val prev = prevCorners ?: run {
             pendingJumpCorners = null
             return candidate
         }
         val diag = hypot((prev.h1.x - prev.a8.x).toDouble(), (prev.h1.y - prev.a8.y).toDouble()).toFloat()
             .coerceAtLeast(100f)
+        // Compare against camera-upright normalized corners so a 90/180 label flip doesn't look like a jump
+        val prevUp = prev.toCameraUpright().first
+        val candUp = candidate.toCameraUpright().first
         val maxShift = maxOf(
-            hypot((candidate.a8.x - prev.a8.x).toDouble(), (candidate.a8.y - prev.a8.y).toDouble()).toFloat(),
-            hypot((candidate.h8.x - prev.h8.x).toDouble(), (candidate.h8.y - prev.h8.y).toDouble()).toFloat(),
-            hypot((candidate.h1.x - prev.h1.x).toDouble(), (candidate.h1.y - prev.h1.y).toDouble()).toFloat(),
-            hypot((candidate.a1.x - prev.a1.x).toDouble(), (candidate.a1.y - prev.a1.y).toDouble()).toFloat()
+            hypot((candUp.a8.x - prevUp.a8.x).toDouble(), (candUp.a8.y - prevUp.a8.y).toDouble()).toFloat(),
+            hypot((candUp.h8.x - prevUp.h8.x).toDouble(), (candUp.h8.y - prevUp.h8.y).toDouble()).toFloat(),
+            hypot((candUp.h1.x - prevUp.h1.x).toDouble(), (candUp.h1.y - prevUp.h1.y).toDouble()).toFloat(),
+            hypot((candUp.a1.x - prevUp.a1.x).toDouble(), (candUp.a1.y - prevUp.a1.y).toDouble()).toFloat()
         )
-        if (maxShift <= diag * 0.18f) {
+        if (maxShift <= diag * 0.20f) {
             pendingJumpCorners = null
             return candidate
         }
         val pending = pendingJumpCorners
         if (pending != null) {
-            val diffPending = hypot((candidate.a8.x - pending.a8.x).toDouble(), (candidate.a8.y - pending.a8.y).toDouble()).toFloat()
-            if (diffPending <= diag * 0.12f) {
+            val pendUp = pending.toCameraUpright().first
+            val diffPending = hypot((candUp.a8.x - pendUp.a8.x).toDouble(), (candUp.a8.y - pendUp.a8.y).toDouble()).toFloat()
+            if (diffPending <= diag * 0.14f) {
                 pendingJumpCorners = null
                 smoother.reset()
                 return candidate
@@ -285,110 +393,19 @@ class BoardPoseTracker(
         return true
     }
 
-    /**
-     * Updates the tracked corners from the previous frame to [currentGray] using Lucas-Kanade
-     * pyramidal optical flow on a 5x5 grid of points inside the board + RANSAC homography.
-     */
-    fun trackWithOpticalFlow(currentGray: Mat, timestampSec: Double): PoseDetectionResult? {
-        val pGray = prevGray
-        val pCorners = prevCorners
-        if (pGray == null || pCorners == null || pGray.size() != currentGray.size()) {
-            updatePrevGray(currentGray)
-            return null
-        }
-
-        val proj = BoardProjection.fromCorners(pCorners, currentGray.cols(), currentGray.rows())
-        if (proj == null) {
-            updatePrevGray(currentGray)
-            return null
-        }
-
-        val gridPoints = ArrayList<Point>(25)
-        for (gy in 0..4) {
-            for (gx in 0..4) {
-                val p = proj.projectFlat(0.5f + gx * 1.75f, 0.5f + gy * 1.75f)
-                gridPoints.add(Point(p.x.toDouble(), p.y.toDouble()))
-            }
-        }
-
-        val prevPts = MatOfPoint2f(*gridPoints.toTypedArray())
-        val nextPts = MatOfPoint2f()
-        val status = MatOfByte()
-        val err = MatOfFloat()
-
-        Video.calcOpticalFlowPyrLK(
-            pGray,
-            currentGray,
-            prevPts,
-            nextPts,
-            status,
-            err,
-            Size(21.0, 21.0),
-            3,
-            TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 20, 0.03)
-        )
-
-        val statusArr = status.toArray()
-        val prevArr = prevPts.toArray()
-        val nextArr = nextPts.toArray()
-        val goodPrev = ArrayList<Point>()
-        val goodNext = ArrayList<Point>()
-        for (i in statusArr.indices) {
-            if (statusArr[i].toInt() == 1) {
-                goodPrev.add(prevArr[i])
-                goodNext.add(nextArr[i])
-            }
-        }
-
-        prevPts.release(); nextPts.release(); status.release(); err.release()
-        updatePrevGray(currentGray)
-
-        if (goodPrev.size < 8) return null
-
-        val srcMat = MatOfPoint2f(*goodPrev.toTypedArray())
-        val dstMat = MatOfPoint2f(*goodNext.toTypedArray())
-        val deltaH = Calib3d.findHomography(srcMat, dstMat, Calib3d.RANSAC, 4.0)
-        srcMat.release(); dstMat.release()
-
-        if (deltaH.empty() || deltaH.rows() != 3 || deltaH.cols() != 3) {
-            deltaH.release()
-            return null
-        }
-
-        val hArr = DoubleArray(9)
-        deltaH.get(0, 0, hArr)
-        deltaH.release()
-
-        fun warpPt(p: Point2D): Point2D {
-            val x = hArr[0] * p.x + hArr[1] * p.y + hArr[2]
-            val y = hArr[3] * p.x + hArr[4] * p.y + hArr[5]
-            val w = hArr[6] * p.x + hArr[7] * p.y + hArr[8]
-            return if (kotlin.math.abs(w) > 1e-6) Point2D((x / w).toFloat(), (y / w).toFloat()) else p
-        }
-
-        val updated = BoardCorners(
-            a8 = warpPt(pCorners.a8),
-            h8 = warpPt(pCorners.h8),
-            h1 = warpPt(pCorners.h1),
-            a1 = warpPt(pCorners.a1)
-        )
-
-        if (!isValidBoardQuad(updated, currentGray.cols(), currentGray.rows())) return null
-
-        val smoothed = smoother.smooth(updated, timestampSec)
-        prevCorners = smoothed
-        return PoseDetectionResult(smoothed, lastConfidence, fromOpticalFlow = true)
-    }
-
-    fun setManualCorners(corners: BoardCorners, currentGray: Mat?) {
+    fun setManualCorners(corners: BoardCorners, currentGray: Mat?) = synchronized(poseLock) {
         smoother.reset()
         prevCorners = corners
         pendingJumpCorners = null
         lastConfidence = 1.0f
-        if (currentGray != null) updatePrevGray(currentGray)
+        if (currentGray != null) updatePrevGrayLocked(currentGray)
     }
 
-    fun updatePrevGray(gray: Mat) {
+    fun updatePrevGray(gray: Mat) = synchronized(poseLock) {
+        updatePrevGrayLocked(gray)
+    }
+
+    private fun updatePrevGrayLocked(gray: Mat) {
         prevGray?.release()
         prevGray = gray.clone()
     }
@@ -433,8 +450,10 @@ class BoardPoseTracker(
     }
 
     override fun close() {
-        prevGray?.release()
-        prevGray = null
+        synchronized(poseLock) {
+            prevGray?.release()
+            prevGray = null
+        }
         session.close()
     }
 

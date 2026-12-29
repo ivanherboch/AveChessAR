@@ -4,6 +4,7 @@ import ai.onnxruntime.OrtEnvironment
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.net.Uri
 import androidx.camera.core.ImageProxy
 import com.chessar.offline.chess.BoardState
 import com.chessar.offline.chess.ChessMove
@@ -12,6 +13,7 @@ import com.chessar.offline.chess.EngineAnalysis
 import com.chessar.offline.chess.FenSanitizer
 import com.chessar.offline.chess.Piece
 import com.chessar.offline.chess.PieceColor
+import com.chessar.offline.chess.PieceType
 import com.chessar.offline.chess.Square
 import com.chessar.offline.engine.StockfishUciEngine
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,15 +38,20 @@ data class ChessArUiState(
     val frameHeight: Int = 1,
     val boardCorners: BoardCorners? = null,
     val boardConfidence: Float = 0f,
-    val rotationQuarterTurns: Int = 0,
+    val quarterTurnsFromUpright: Int = 0,
+    val isAutoOrientation: Boolean = true,
     val sideToMove: PieceColor = PieceColor.WHITE,
     val isPositionLocked: Boolean = false,
     val isManualCalibrationMode: Boolean = false,
     val showMiniBoard: Boolean = false,
+    val showAlternativeMove: Boolean = false,
     val handDetected: Boolean = false,
     val isSimulatedBoard: Boolean = false,
     val simulatedBoard: BoardState = BoardState.startingPosition(),
+    val simulatedHistory: List<BoardState> = emptyList(),
     val lastSimulatedMove: ChessMove? = null,
+    val selectedVirtualSquare: Square? = null,
+    val legalTargetsForSelected: List<Square> = emptyList(),
     val detectedBoard: BoardState? = null,
     val isBoardValid: Boolean = false,
     val warnings: List<String> = emptyList(),
@@ -53,16 +61,17 @@ data class ChessArUiState(
     val detectedHeads: List<DetectedHead> = emptyList(),
     val useFrontCamera: Boolean = false,
     val photoFeedback: String? = null,
+    val lastSavedPhotoUri: Uri? = null,
     val photoFlashCounter: Int = 0
 )
 
 /**
- * Coordinates the 100% offline real-time pipeline with decoupled async workers:
- * - Fast path (every camera frame, 30-60 FPS): OpenCV Lucas-Kanade optical flow for BOTH board & all human heads.
- * - Head AI worker (parallel coroutine, ~20 Hz): Hybrid ML Kit Face + YOLO11n-pose FP32 for 360-degree head tracking.
- * - Chess AI worker (parallel coroutine, ~3-4 Hz): FP16 YOLO11-pose board + YOLO11m pieces + empty-board AR simulation.
- * - Stockfish 17 native NDK worker: race-free White <-> Black move computation.
- * - Instant AR Photo Capture with red hats saved directly to the Gallery.
+ * Coordinates the 100% offline real-time pipeline (AveChessAR v2.0):
+ * - Thread-safe 60 FPS optical flow + forward-propagated async YOLO11s-pose board tracker
+ * - Camera-upright 3D piece recognition + spatial bipartite square assignment + auto-orientation
+ * - Playable touch-to-move 3D virtual AR chess on empty physical chessboards
+ * - 3D cranium-aware 360° human head tracking + full-scene HD AR photo capture & share
+ * - Stockfish 17 native NDK with French SAN notation, continuation preview, and 2nd-best move
  */
 class ChessArController(private val context: Context) {
 
@@ -82,6 +91,7 @@ class ChessArController(private val context: Context) {
     private val photoCaptureRequested = AtomicBoolean(false)
     private val turnVersion = AtomicLong(0L)
 
+    @Volatile private var rawTrackedCorners: BoardCorners? = null
     @Volatile private var lastPoseAiMs = 0L
     @Volatile private var lastPieceAiMs = 0L
     @Volatile private var lastHeadAiMs = 0L
@@ -102,7 +112,7 @@ class ChessArController(private val context: Context) {
                 pieceRecognizer = PieceRecognizer(context, env)
                 headDetector = HumanHeadDetector(context, env)
 
-                _uiState.update { it.copy(statusMessage = "Démarrage de Stockfish…") }
+                _uiState.update { it.copy(statusMessage = "Démarrage de Stockfish 17…") }
                 val (bigNet, smallNet) = StockfishUciEngine.extractNnueFiles(context)
                 val ok = stockfish.initialize(
                     bigNetPath = bigNet.absolutePath,
@@ -130,10 +140,6 @@ class ChessArController(private val context: Context) {
         }
     }
 
-    /**
-     * Ultra-fast camera frame handler (stays at 30-60 FPS!):
-     * Runs only lightweight optical flow synchronously; dispatches heavy ONNX models to parallel coroutines.
-     */
     fun processCameraFrame(imageProxy: ImageProxy) {
         if (!_uiState.value.isReady || !frameBusy.compareAndSet(false, true)) {
             imageProxy.close()
@@ -155,49 +161,72 @@ class ChessArController(private val context: Context) {
 
             val grayMat = tracker.bitmapToGrayMat(bitmap)
 
-            // 1. Fast 60 FPS optical flow for ALL human heads (never blocked by chess AI!)
+            // 1. Fast 60 FPS optical flow for ALL human heads
             val flowHeads = heads.trackHeadsWithOpticalFlow(grayMat, nowMs)
 
-            // 1b. If user tapped the Photo button, composite this exact frame + all red hats & save to Gallery!
-            if (photoCaptureRequested.compareAndSet(true, false)) {
-                val photoBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-                val snapshotHeads = flowHeads.ifEmpty { _uiState.value.detectedHeads }
-                _uiState.update { it.copy(photoFlashCounter = it.photoFlashCounter + 1) }
-                scope.launch(Dispatchers.IO) {
-                    val savedName = ArPhotoCompositor.savePhotoWithHats(context, photoBmp, snapshotHeads)
-                    photoBmp.recycle()
-                    val msg = if (savedName != null) {
-                        "📸 Photo enregistrée dans la galerie !"
-                    } else {
-                        "Impossible d'enregistrer la photo"
-                    }
-                    _uiState.update { it.copy(photoFeedback = msg) }
-                    kotlinx.coroutines.delay(2400L)
-                    _uiState.update { if (it.photoFeedback == msg) it.copy(photoFeedback = null) else it }
-                }
-            }
-
-            // 2. Fast 60 FPS optical flow for chessboard corners (unless in manual calibration)
+            // 2. Fast 60 FPS optical flow for chessboard corners (unless in manual calibration or front selfie cam)
             val stateSnap = _uiState.value
-            val flowBoard = if (!stateSnap.isManualCalibrationMode) {
+            val flowBoard = if (!stateSnap.isManualCalibrationMode && !isFront) {
                 tracker.trackWithOpticalFlow(grayMat, nowSec)
             } else {
                 tracker.updatePrevGray(grayMat)
                 null
             }
 
-            val effectiveFlowCorners = flowBoard?.corners?.rotated(stateSnap.rotationQuarterTurns)
+            if (flowBoard != null) {
+                rawTrackedCorners = flowBoard.corners
+            }
+            val orientedFlowCorners = flowBoard?.corners?.let { raw ->
+                raw.toCameraUpright().first.rotated(_uiState.value.quarterTurnsFromUpright)
+            }
+
             _uiState.update {
                 it.copy(
                     frameWidth = bitmap.width,
                     frameHeight = bitmap.height,
-                    boardCorners = effectiveFlowCorners ?: it.boardCorners,
+                    boardCorners = if (it.isManualCalibrationMode) it.boardCorners else (orientedFlowCorners ?: it.boardCorners),
                     boardConfidence = flowBoard?.confidence ?: it.boardConfidence,
                     detectedHeads = flowHeads
                 )
             }
 
-            // 3. Dispatch 360-degree Human Pose AI (~18-25 Hz) in parallel without blocking camera loop
+            // 2b. Full-scene HD AR Photo Capture (includes 3D chess AR overlay + all red hats!)
+            if (photoCaptureRequested.compareAndSet(true, false)) {
+                val photoBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                val snap = _uiState.value
+                val snapshotHeads = flowHeads.ifEmpty { snap.detectedHeads }
+                _uiState.update { it.copy(photoFlashCounter = it.photoFlashCounter + 1) }
+                scope.launch(Dispatchers.IO) {
+                    val saved = ArPhotoCompositor.saveFullArPhoto(
+                        context = context,
+                        cameraBitmap = photoBmp,
+                        heads = snapshotHeads,
+                        boardCorners = if (snap.useFrontCamera) null else snap.boardCorners,
+                        analysis = snap.analysis,
+                        isSimulatedBoard = snap.isSimulatedBoard,
+                        simulatedBoard = snap.simulatedBoard,
+                        showAlternativeMove = snap.showAlternativeMove
+                    )
+                    photoBmp.recycle()
+                    val msg = if (saved != null) {
+                        "📸 Photo HD enregistrée !"
+                    } else {
+                        "Impossible d'enregistrer la photo"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            photoFeedback = msg,
+                            lastSavedPhotoUri = saved?.uri
+                        )
+                    }
+                    delay(4200L)
+                    _uiState.update {
+                        if (it.photoFeedback == msg) it.copy(photoFeedback = null) else it
+                    }
+                }
+            }
+
+            // 3. Dispatch 360-degree Human Pose + ML Kit Face AI (~20 Hz) in parallel
             if (nowMs - lastHeadAiMs >= 45L && headAiBusy.compareAndSet(false, true)) {
                 lastHeadAiMs = nowMs
                 val headBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
@@ -213,23 +242,26 @@ class ChessArController(private val context: Context) {
                 }
             }
 
-            // 4. Dispatch Chess Board + Piece AI asynchronously (~3-4 Hz) without blocking hats!
-            val needBoardAi = !stateSnap.isManualCalibrationMode &&
-                (stateSnap.boardCorners == null || nowMs - lastPoseAiMs >= 450L)
-            val needPieceAi = !stateSnap.isPositionLocked && !stateSnap.isManualCalibrationMode &&
-                (stateSnap.boardCorners != null) && (nowMs - lastPieceAiMs >= 280L)
+            // 4. Dispatch Chess Board + Piece AI asynchronously (~3-4 Hz) on back camera
+            if (!isFront) {
+                val needBoardAi = !stateSnap.isManualCalibrationMode &&
+                    (rawTrackedCorners == null || nowMs - lastPoseAiMs >= 450L)
+                val needPieceAi = !stateSnap.isPositionLocked && !stateSnap.isManualCalibrationMode &&
+                    (rawTrackedCorners != null || stateSnap.boardCorners != null) &&
+                    (nowMs - lastPieceAiMs >= 280L)
 
-            if ((needBoardAi || needPieceAi) && chessAiBusy.compareAndSet(false, true)) {
-                val chessBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-                val chessGray = grayMat.clone()
-                scope.launch(Dispatchers.Default) {
-                    try {
-                        runChessAiPass(chessBmp, chessGray, needBoardAi, needPieceAi)
-                    } catch (_: Exception) {
-                    } finally {
-                        chessBmp.recycle()
-                        chessGray.release()
-                        chessAiBusy.set(false)
+                if ((needBoardAi || needPieceAi) && chessAiBusy.compareAndSet(false, true)) {
+                    val chessBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                    val chessGray = grayMat.clone()
+                    scope.launch(Dispatchers.Default) {
+                        try {
+                            runChessAiPass(chessBmp, chessGray, needBoardAi, needPieceAi)
+                        } catch (_: Exception) {
+                        } finally {
+                            chessBmp.recycle()
+                            chessGray.release()
+                            chessAiBusy.set(false)
+                        }
                     }
                 }
             }
@@ -254,16 +286,26 @@ class ChessArController(private val context: Context) {
         val nowMs = System.currentTimeMillis()
         val nowSec = nowMs / 1000.0
 
-        var effectiveCorners = _uiState.value.boardCorners
+        var currentRaw = rawTrackedCorners
         if (runBoardAi) {
             lastPoseAiMs = nowMs
             val poseResult = tracker.detectCornersWithAi(bitmap, grayMat, nowSec)
             if (poseResult != null) {
-                tracker.updatePrevGray(grayMat)
-                effectiveCorners = poseResult.corners.rotated(_uiState.value.rotationQuarterTurns)
+                currentRaw = poseResult.corners
+                rawTrackedCorners = currentRaw
+                val stateNow = _uiState.value
+                // Initialize default orientation from pose model until piece auto-orientation refines it
+                val (_, poseTurns) = currentRaw.toCameraUpright()
+                val turns = if (stateNow.isAutoOrientation && stateNow.detectedBoard == null) {
+                    poseTurns
+                } else {
+                    stateNow.quarterTurnsFromUpright
+                }
+                val oriented = currentRaw.toCameraUpright().first.rotated(turns)
                 _uiState.update {
                     it.copy(
-                        boardCorners = effectiveCorners,
+                        quarterTurnsFromUpright = turns,
+                        boardCorners = oriented,
                         boardConfidence = poseResult.confidence
                     )
                 }
@@ -271,14 +313,21 @@ class ChessArController(private val context: Context) {
         }
 
         val latestState = _uiState.value
-        if (runPieceAi && effectiveCorners != null && !latestState.isPositionLocked && !latestState.isManualCalibrationMode) {
+        val rawForRec = currentRaw ?: latestState.boardCorners
+        if (runPieceAi && rawForRec != null && !latestState.isPositionLocked && !latestState.isManualCalibrationMode) {
             lastPieceAiMs = nowMs
             val versionBeforeRec = turnVersion.get()
-            val rec = recognizer.recognize(bitmap, effectiveCorners)
+            val manualTurns = if (latestState.isAutoOrientation) null else latestState.quarterTurnsFromUpright
+            val rec = recognizer.recognize(bitmap, rawForRec, manualQuarterTurnsOverride = manualTurns)
+
+            val resolvedTurns = rec.autoQuarterTurnsFromUpright
+            val orientedCorners = rawForRec.toCameraUpright().first.rotated(resolvedTurns)
 
             if (rec.handDetected) {
                 _uiState.update {
                     it.copy(
+                        quarterTurnsFromUpright = resolvedTurns,
+                        boardCorners = orientedCorners,
                         handDetected = true,
                         statusMessage = "Main détectée…"
                     )
@@ -290,13 +339,15 @@ class ChessArController(private val context: Context) {
                     val simBoard = fresh.simulatedBoard.copy(sideToMove = fresh.sideToMove)
                     _uiState.update {
                         it.copy(
+                            quarterTurnsFromUpright = resolvedTurns,
+                            boardCorners = orientedCorners,
                             handDetected = false,
                             isSimulatedBoard = true,
                             simulatedBoard = simBoard,
                             detectedBoard = simBoard,
                             isBoardValid = true,
                             warnings = emptyList(),
-                            statusMessage = "Échiquier vide — Pièces AR simulées"
+                            statusMessage = "Touchez une pièce en AR pour jouer"
                         )
                     }
                     triggerStockfishAnalysis(simBoard, versionBeforeRec)
@@ -351,8 +402,12 @@ class ChessArController(private val context: Context) {
                 if (versionBeforeRec == turnVersion.get()) {
                     _uiState.update {
                         it.copy(
+                            quarterTurnsFromUpright = resolvedTurns,
+                            boardCorners = orientedCorners,
                             handDetected = false,
                             isSimulatedBoard = false,
+                            selectedVirtualSquare = null,
+                            legalTargetsForSelected = emptyList(),
                             detectedBoard = finalBoard,
                             isBoardValid = isValidNow,
                             sideToMove = nextSide,
@@ -368,29 +423,113 @@ class ChessArController(private val context: Context) {
         }
     }
 
+    /**
+     * Interactive Touch-to-Play on the live 3D AR empty chessboard:
+     * - Tap one of your virtual pieces -> highlights it + shows all its legal target squares in AR.
+     * - Tap a highlighted legal target square -> plays your move in 3D AR and asks Stockfish for the reply!
+     */
+    fun onVirtualSquareTap(tappedSquare: Square) {
+        val current = _uiState.value
+        if (!current.isSimulatedBoard || current.isManualCalibrationMode) return
+        val board = current.simulatedBoard
+        val legalMoves = ChessRules.generateLegalMoves(board)
+
+        val selected = current.selectedVirtualSquare
+        if (selected != null) {
+            // Check if tappedSquare is a legal destination for the selected piece
+            val matchingMove = legalMoves.firstOrNull { move ->
+                move.from == selected && move.to == tappedSquare &&
+                    (move.promotion == null || move.promotion == PieceType.QUEEN)
+            }
+            if (matchingMove != null) {
+                applySimulatedMove(matchingMove)
+                return
+            }
+        }
+
+        // Otherwise check if user tapped one of the active side's pieces
+        val pieceAtTap = board[tappedSquare]
+        if (pieceAtTap != null && pieceAtTap.color == board.sideToMove) {
+            val targets = legalMoves.filter { it.from == tappedSquare }.map { it.to }.distinct()
+            _uiState.update {
+                it.copy(
+                    selectedVirtualSquare = tappedSquare,
+                    legalTargetsForSelected = targets,
+                    statusMessage = "${pieceAtTap.unicodeSymbol} ${tappedSquare.algebraic.uppercase()} sélectionné (${targets.size} coups)"
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    selectedVirtualSquare = null,
+                    legalTargetsForSelected = emptyList()
+                )
+            }
+        }
+    }
+
+    /** Plays Stockfish's recommended move on the virtual AR board. */
     fun playSimulatedBestMove() {
         val current = _uiState.value
         val move = current.analysis?.bestMove?.move ?: return
         if (!current.isSimulatedBoard) return
+        applySimulatedMove(move)
+    }
+
+    private fun applySimulatedMove(move: ChessMove) {
+        val current = _uiState.value
+        val newVersion = turnVersion.incrementAndGet()
+        lastAnalyzedFen = null
+        analysisJob?.cancel()
+        stockfish.requestStop()
+
+        val san = ChessRules.formatFrenchSan(current.simulatedBoard, move)
+        val nextBoard = ChessRules.applyMove(current.simulatedBoard, move)
+        val updatedHistory = (current.simulatedHistory + current.simulatedBoard).takeLast(30)
+
+        _uiState.update {
+            it.copy(
+                simulatedBoard = nextBoard,
+                simulatedHistory = updatedHistory,
+                detectedBoard = nextBoard,
+                sideToMove = nextBoard.sideToMove,
+                lastSimulatedMove = move,
+                selectedVirtualSquare = null,
+                legalTargetsForSelected = emptyList(),
+                analysis = null,
+                isAnalyzing = true,
+                statusMessage = "Coup $san joué en AR !"
+            )
+        }
+        triggerStockfishAnalysis(nextBoard, newVersion)
+    }
+
+    fun undoSimulatedMove() {
+        val current = _uiState.value
+        if (!current.isSimulatedBoard || current.simulatedHistory.isEmpty()) return
 
         val newVersion = turnVersion.incrementAndGet()
         lastAnalyzedFen = null
         analysisJob?.cancel()
         stockfish.requestStop()
 
-        val nextBoard = ChessRules.applyMove(current.simulatedBoard, move)
+        val prevBoard = current.simulatedHistory.last()
+        val remaining = current.simulatedHistory.dropLast(1)
         _uiState.update {
             it.copy(
-                simulatedBoard = nextBoard,
-                detectedBoard = nextBoard,
-                sideToMove = nextBoard.sideToMove,
-                lastSimulatedMove = move,
+                simulatedBoard = prevBoard,
+                simulatedHistory = remaining,
+                detectedBoard = prevBoard,
+                sideToMove = prevBoard.sideToMove,
+                lastSimulatedMove = null,
+                selectedVirtualSquare = null,
+                legalTargetsForSelected = emptyList(),
                 analysis = null,
                 isAnalyzing = true,
-                statusMessage = "Coup ${move.readableArrow} joué en AR !"
+                statusMessage = "Coup annulé"
             )
         }
-        triggerStockfishAnalysis(nextBoard, newVersion)
+        triggerStockfishAnalysis(prevBoard, newVersion)
     }
 
     fun resetSimulatedBoard() {
@@ -403,12 +542,15 @@ class ChessArController(private val context: Context) {
         _uiState.update {
             it.copy(
                 simulatedBoard = start,
+                simulatedHistory = emptyList(),
                 detectedBoard = start,
                 sideToMove = PieceColor.WHITE,
                 lastSimulatedMove = null,
+                selectedVirtualSquare = null,
+                legalTargetsForSelected = emptyList(),
                 analysis = null,
                 isAnalyzing = true,
-                statusMessage = "Nouvelle partie AR simulée"
+                statusMessage = "Nouvelle partie AR — touchez une pièce !"
             )
         }
         triggerStockfishAnalysis(start, newVersion)
@@ -444,6 +586,8 @@ class ChessArController(private val context: Context) {
                 sideToMove = color,
                 simulatedBoard = if (current.isSimulatedBoard && updatedBoard != null) updatedBoard else current.simulatedBoard,
                 detectedBoard = updatedBoard,
+                selectedVirtualSquare = null,
+                legalTargetsForSelected = emptyList(),
                 isBoardValid = validForNewSide,
                 analysis = null,
                 isAnalyzing = validForNewSide,
@@ -459,16 +603,27 @@ class ChessArController(private val context: Context) {
     }
 
     fun rotateBoardClockwise() {
-        pieceRecognizer?.resetTemporalVotes()
         lastAnalyzedFen = null
         lastValidBoard = null
-        _uiState.update {
-            it.copy(
-                rotationQuarterTurns = (it.rotationQuarterTurns + 1) % 4,
+        _uiState.update { current ->
+            val nextTurns = (current.quarterTurnsFromUpright + 1) % 4
+            val baseRaw = rawTrackedCorners ?: current.boardCorners
+            val rotatedCorners = baseRaw?.toCameraUpright()?.first?.rotated(nextTurns) ?: current.boardCorners
+            current.copy(
+                quarterTurnsFromUpright = nextTurns,
+                isAutoOrientation = false,
+                boardCorners = rotatedCorners,
                 manualOverrides = emptyMap(),
-                analysis = null
+                selectedVirtualSquare = null,
+                legalTargetsForSelected = emptyList(),
+                analysis = null,
+                statusMessage = "Plateau pivoté (${nextTurns * 90}°)"
             )
         }
+    }
+
+    fun toggleAlternativeMove() {
+        _uiState.update { it.copy(showAlternativeMove = !it.showAlternativeMove) }
     }
 
     fun toggleMiniBoard() {
@@ -489,16 +644,27 @@ class ChessArController(private val context: Context) {
                 a1 = Point2D(current.frameWidth * 0.15f, current.frameHeight * 0.75f)
             )
             if (!entering) {
+                rawTrackedCorners = defaultCorners
+                val (_, manualTurns) = defaultCorners.toCameraUpright()
                 poseTracker?.setManualCorners(defaultCorners, null)
-                pieceRecognizer?.resetTemporalVotes()
+                pieceRecognizer?.resetTemporalVotes(clearOrientationLock = true)
                 lastAnalyzedFen = null
+                current.copy(
+                    isManualCalibrationMode = false,
+                    boardCorners = defaultCorners,
+                    quarterTurnsFromUpright = manualTurns,
+                    isAutoOrientation = false,
+                    statusMessage = "Coins validés"
+                )
+            } else {
+                current.copy(
+                    isManualCalibrationMode = true,
+                    boardCorners = defaultCorners,
+                    selectedVirtualSquare = null,
+                    legalTargetsForSelected = emptyList(),
+                    statusMessage = "Placez les 4 coins (a8, h8, h1, a1)"
+                )
             }
-            current.copy(
-                isManualCalibrationMode = entering,
-                boardCorners = defaultCorners,
-                rotationQuarterTurns = if (entering) 0 else current.rotationQuarterTurns,
-                statusMessage = if (entering) "Placez les 4 coins sur l'échiquier" else "Coins validés"
-            )
         }
     }
 
@@ -540,10 +706,17 @@ class ChessArController(private val context: Context) {
     }
 
     fun clearManualOverrides() {
-        pieceRecognizer?.resetTemporalVotes()
+        pieceRecognizer?.resetTemporalVotes(clearOrientationLock = true)
         lastAnalyzedFen = null
         emptyBoardStreak = 0
-        _uiState.update { it.copy(manualOverrides = emptyMap(), analysis = null) }
+        _uiState.update {
+            it.copy(
+                manualOverrides = emptyMap(),
+                isAutoOrientation = true,
+                analysis = null,
+                statusMessage = "Orientation auto réactivée"
+            )
+        }
     }
 
     private fun triggerStockfishAnalysis(board: BoardState, expectedTurnVersion: Long) {
@@ -563,7 +736,7 @@ class ChessArController(private val context: Context) {
                         analysis = result,
                         isAnalyzing = false,
                         statusMessage = if (it.isSimulatedBoard) {
-                            "Échiquier vide — Pièces AR simulées"
+                            "Touchez une pièce en AR pour jouer"
                         } else {
                             "Coup conseillé pour les $sideLabel"
                         }

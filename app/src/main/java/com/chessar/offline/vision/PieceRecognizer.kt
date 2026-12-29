@@ -19,6 +19,7 @@ import org.opencv.core.MatOfDouble
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.nio.FloatBuffer
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 
@@ -33,8 +34,14 @@ data class RawPieceDetection(
     val secondConfidence: Float = 0f
 )
 
+data class AssignedSquareDetection(
+    val squareIndex: Int, // 0..63 in camera-upright coordinates
+    val detection: RawPieceDetection
+)
+
 data class PieceRecognitionFrame(
-    val squareCandidates: List<List<SquareCandidate>>, // 64 squares (rank * 8 + file)
+    val squareCandidates: List<List<SquareCandidate>>, // 64 squares in final oriented chess coordinates
+    val autoQuarterTurnsFromUpright: Int,
     val handDetected: Boolean,
     val totalPiecesDetected: Int,
     val isBoardEmpty: Boolean
@@ -42,11 +49,15 @@ data class PieceRecognitionFrame(
 
 /**
  * High-accuracy 3D chess piece recognizer using FP16 YOLO11m (chess_pieces.onnx):
- * - Adaptive CLAHE lighting normalization on dim / low-contrast warped boards.
- * - Top-2 class preservation per detection so FenSanitizer has real runner-up probabilities
- *   (crucial for recovering Kings misclassified as Queens or resolving duplicate Kings).
- * - Piece-height-aware 3D base anchoring (taller pieces anchor lower inside their box).
- * - Exponential temporal voting + clean empty-board detection for virtual AR mode.
+ * - **Camera-Upright Warping**: Always warps the physical board with the camera-nearest edge at the
+ *   bottom of the 640x640 image so 3D pieces stand upright for YOLO11m from EVERY side of the table,
+ *   then rotates the logical 8x8 square grid afterward!
+ * - **3D Camera-Ray Parallax Compensation**: Computes the 3D camera center relative to the board to
+ *   compensate both vertical and lateral perspective lean of tall pieces (Kings, Queens, Bishops).
+ * - **Spatial Bipartite One-Piece-Per-Square Assignment**: Prevents tall back-rank pieces from
+ *   colliding with adjacent second-rank pawns across square borders.
+ * - **Smart Auto-Orientation**: Combines empty-square luminance parity ("white on right") with
+ *   camp home-rank scoring when `manualQuarterTurns` is null.
  */
 class PieceRecognizer(
     context: Context,
@@ -56,18 +67,17 @@ class PieceRecognizer(
     private val session: OrtSession
     private val inputName: String
 
-    // Exponential moving average of per-square piece votes (64 x 12 classes)
+    // Exponential moving average of per-square piece votes in CAMERA-UPRIGHT coordinates (64 x 12)
+    private val votesLock = Any()
     private val temporalVotes = Array(64) { FloatArray(12) }
     private var stableFrameCount = 0
+    private var lockedAutoTurns: Int? = null
 
     companion object {
         const val MODEL_ASSET = "models/chess_pieces.onnx"
         const val BOARD_SIZE = 640
         const val CLASS_HAND = 0
 
-        // Exact class mapping from surawut/yolo11m_pieces.pt:
-        // {0: 'Hand', 1: 'bB', 2: 'bK', 3: 'bN', 4: 'bP', 5: 'bQ', 6: 'bR',
-        //  7: 'wB', 8: 'wK', 9: 'wN', 10: 'wP', 11: 'wQ', 12: 'wR'}
         val PIECE_CLASSES: Array<Piece> = arrayOf(
             Piece(PieceColor.BLACK, PieceType.BISHOP), // 1 -> idx 0
             Piece(PieceColor.BLACK, PieceType.KING),   // 2 -> idx 1
@@ -94,77 +104,97 @@ class PieceRecognizer(
         inputName = session.inputNames.first()
     }
 
-    fun resetTemporalVotes() {
+    fun resetTemporalVotes(clearOrientationLock: Boolean = false) = synchronized(votesLock) {
         for (sq in 0 until 64) temporalVotes[sq].fill(0f)
         stableFrameCount = 0
+        if (clearOrientationLock) lockedAutoTurns = null
     }
 
-    fun recognize(frameBitmap: Bitmap, corners: BoardCorners): PieceRecognitionFrame {
-        val warped = warpBoardToTopDown(frameBitmap, corners)
+    /**
+     * Recognizes all 3D pieces on [rawDetectedCorners].
+     * If [manualQuarterTurnsOverride] is null, auto-detects the true chess orientation (White/Black/sideways).
+     */
+    fun recognize(
+        frameBitmap: Bitmap,
+        rawDetectedCorners: BoardCorners,
+        manualQuarterTurnsOverride: Int? = null
+    ): PieceRecognitionFrame {
+        val (uprightCorners, poseHintTurns) = rawDetectedCorners.toCameraUpright()
+        val uprightProj = BoardProjection.fromCorners(uprightCorners, frameBitmap.width, frameBitmap.height)
+        val camPos = uprightProj?.cameraBoardPosition ?: Triple(4f, 11f, 8f)
+
+        val warped = warpBoardToTopDown(frameBitmap, uprightCorners)
+        val squareLuminances = computeWarpedSquareLuminances(warped)
         val detections = runInferenceOnWarped(warped)
         warped.recycle()
 
         val handDetected = detections.any { it.classId == CLASS_HAND && it.confidence >= 0.40f }
         if (handDetected) {
+            val uprightCands = synchronized(votesLock) { buildUprightCandidatesLocked() }
+            val turns = manualQuarterTurnsOverride ?: lockedAutoTurns ?: poseHintTurns
             return PieceRecognitionFrame(
-                squareCandidates = buildCandidatesFromVotes(),
+                squareCandidates = BoardOrientationResolver.rotateSquareCandidates(uprightCands, turns),
+                autoQuarterTurnsFromUpright = turns,
                 handDetected = true,
                 totalPiecesDetected = detections.count { it.classId != CLASS_HAND },
                 isBoardEmpty = false
             )
         }
 
-        // Decay previous temporal votes and accumulate current frame
-        val decay = if (stableFrameCount == 0) 0f else 0.50f
-        val weight = 1f - decay
-        for (sq in 0 until 64) {
-            for (c in 0 until 12) temporalVotes[sq][c] *= decay
-        }
+        val pieceDets = detections.filter { it.classId in 1..12 }
+        val strongPieceCount = pieceDets.count { it.confidence >= 0.45f }
+        val assigned = assignDetectionsToUniqueSquares(pieceDets, camPos)
 
-        val cellSize = BOARD_SIZE / 8f
-        var pieceCount = 0
-        var strongPieceCount = 0
+        val uprightCandidates: List<List<SquareCandidate>>
+        val chosenTurns: Int
 
-        for (det in detections) {
-            if (det.classId !in 1..12) continue
-            pieceCount++
-            if (det.confidence >= 0.45f) strongPieceCount++
-
-            val piece = PIECE_CLASSES[det.classId - 1]
-            // Piece-height-aware 3D base anchor: tall pieces (King/Queen/Bishop) anchor lower
-            val verticalRatio = when (piece.type) {
-                PieceType.KING, PieceType.QUEEN, PieceType.BISHOP -> 0.62f
-                PieceType.ROOK, PieceType.KNIGHT -> 0.58f
-                PieceType.PAWN -> 0.54f
+        synchronized(votesLock) {
+            val decay = if (stableFrameCount == 0) 0f else 0.50f
+            val weight = 1f - decay
+            for (sq in 0 until 64) {
+                for (c in 0 until 12) temporalVotes[sq][c] *= decay
             }
 
-            val anchorX = (det.x1 + det.x2) * 0.5f
-            val anchorY = det.y1 + (det.y2 - det.y1) * verticalRatio
-            val file = (anchorX / cellSize).toInt().coerceIn(0, 7)
-            val topRow = (anchorY / cellSize).toInt().coerceIn(0, 7)
-            val rank = 7 - topRow
-            val sqIdx = rank * 8 + file
+            for (item in assigned) {
+                val det = item.detection
+                val sqIdx = item.squareIndex
+                val primaryIdx = det.classId - 1
+                temporalVotes[sqIdx][primaryIdx] = min(1f, temporalVotes[sqIdx][primaryIdx] + det.confidence * weight)
 
-            val primaryIdx = det.classId - 1
-            temporalVotes[sqIdx][primaryIdx] = min(1f, temporalVotes[sqIdx][primaryIdx] + det.confidence * weight)
+                if (det.secondClassId in 1..12 && det.secondConfidence >= 0.12f) {
+                    val secIdx = det.secondClassId - 1
+                    temporalVotes[sqIdx][secIdx] = min(1f, temporalVotes[sqIdx][secIdx] + det.secondConfidence * weight * 0.85f)
+                }
+            }
+            stableFrameCount++
+            uprightCandidates = buildUprightCandidatesLocked()
 
-            // Also record runner-up class probability so FenSanitizer can resolve King/Queen ambiguity
-            if (det.secondClassId in 1..12 && det.secondConfidence >= 0.12f) {
-                val secIdx = det.secondClassId - 1
-                temporalVotes[sqIdx][secIdx] = min(1f, temporalVotes[sqIdx][secIdx] + det.secondConfidence * weight * 0.85f)
+            chosenTurns = if (manualQuarterTurnsOverride != null) {
+                manualQuarterTurnsOverride
+            } else {
+                val inferred = BoardOrientationResolver.inferBestQuarterTurns(
+                    uprightCandidates = uprightCandidates,
+                    uprightSquareLuminance = squareLuminances,
+                    poseHintTurns = lockedAutoTurns ?: poseHintTurns
+                )
+                if (strongPieceCount >= 4 || lockedAutoTurns == null) {
+                    lockedAutoTurns = inferred
+                }
+                lockedAutoTurns ?: inferred
             }
         }
-        stableFrameCount++
 
+        val orientedCandidates = BoardOrientationResolver.rotateSquareCandidates(uprightCandidates, chosenTurns)
         return PieceRecognitionFrame(
-            squareCandidates = buildCandidatesFromVotes(),
+            squareCandidates = orientedCandidates,
+            autoQuarterTurnsFromUpright = chosenTurns,
             handDetected = false,
-            totalPiecesDetected = pieceCount,
-            isBoardEmpty = (strongPieceCount == 0 && pieceCount <= 1)
+            totalPiecesDetected = pieceDets.size,
+            isBoardEmpty = (strongPieceCount == 0 && pieceDets.size <= 1)
         )
     }
 
-    private fun buildCandidatesFromVotes(): List<List<SquareCandidate>> {
+    private fun buildUprightCandidatesLocked(): List<List<SquareCandidate>> {
         return List(64) { sqIdx ->
             val votes = temporalVotes[sqIdx]
             val list = ArrayList<SquareCandidate>(3)
@@ -178,14 +208,14 @@ class PieceRecognizer(
         }
     }
 
-    private fun warpBoardToTopDown(src: Bitmap, corners: BoardCorners): Bitmap {
+    private fun warpBoardToTopDown(src: Bitmap, uprightCorners: BoardCorners): Bitmap {
         val dst = Bitmap.createBitmap(BOARD_SIZE, BOARD_SIZE, Bitmap.Config.ARGB_8888)
         val matrix = Matrix()
         val srcPts = floatArrayOf(
-            corners.a8.x, corners.a8.y,
-            corners.h8.x, corners.h8.y,
-            corners.h1.x, corners.h1.y,
-            corners.a1.x, corners.a1.y
+            uprightCorners.a8.x, uprightCorners.a8.y,
+            uprightCorners.h8.x, uprightCorners.h8.y,
+            uprightCorners.h1.x, uprightCorners.h1.y,
+            uprightCorners.a1.x, uprightCorners.a1.y
         )
         val dstPts = floatArrayOf(
             0f, 0f,
@@ -200,10 +230,41 @@ class PieceRecognizer(
         return dst
     }
 
-    /**
-     * Converts the 640x640 warped board to an NCHW float tensor, applying adaptive CLAHE
-     * lighting normalization automatically if the scene is dim or low-contrast.
-     */
+    /** Samples the central 40% patch of each of the 64 warped squares to measure square luminance. */
+    private fun computeWarpedSquareLuminances(warped: Bitmap): FloatArray {
+        val pixels = IntArray(BOARD_SIZE * BOARD_SIZE)
+        warped.getPixels(pixels, 0, BOARD_SIZE, 0, 0, BOARD_SIZE, BOARD_SIZE)
+        val cell = BOARD_SIZE / 8
+        val out = FloatArray(64)
+        for (topRow in 0..7) {
+            val rank = 7 - topRow
+            for (file in 0..7) {
+                var sum = 0L
+                var cnt = 0
+                val xStart = file * cell + (cell * 3) / 10
+                val xEnd = file * cell + (cell * 7) / 10
+                val yStart = topRow * cell + (cell * 3) / 10
+                val yEnd = topRow * cell + (cell * 7) / 10
+                var y = yStart
+                while (y < yEnd) {
+                    var x = xStart
+                    while (x < xEnd) {
+                        val px = pixels[y * BOARD_SIZE + x]
+                        val r = (px shr 16) and 0xFF
+                        val g = (px shr 8) and 0xFF
+                        val b = px and 0xFF
+                        sum += ((r * 77 + g * 150 + b * 29) shr 8)
+                        cnt++
+                        x += 2
+                    }
+                    y += 2
+                }
+                out[rank * 8 + file] = if (cnt > 0) sum.toFloat() / cnt else 128f
+            }
+        }
+        return out
+    }
+
     private fun runInferenceOnWarped(warped: Bitmap): List<RawPieceDetection> {
         val pixels = IntArray(BOARD_SIZE * BOARD_SIZE)
         warped.getPixels(pixels, 0, BOARD_SIZE, 0, 0, BOARD_SIZE, BOARD_SIZE)
@@ -288,6 +349,86 @@ class PieceRecognizer(
     override fun close() {
         session.close()
     }
+}
+
+/**
+ * Spatial one-piece-per-square assignment solver with 3D camera-ray parallax compensation.
+ * Eliminates collisions where a tall back-rank Queen/King leaning over a second-rank Pawn
+ * previously overwrote the pawn and left its own square empty.
+ */
+fun assignDetectionsToUniqueSquares(
+    detections: List<RawPieceDetection>,
+    cameraBoardPos: Triple<Float, Float, Float> = Triple(4f, 11f, 8f),
+    boardSizePx: Float = PieceRecognizer.BOARD_SIZE.toFloat()
+): List<AssignedSquareDetection> {
+    if (detections.isEmpty()) return emptyList()
+    val cellSize = boardSizePx / 8f
+    val (camBx, _, camBz) = cameraBoardPos
+
+    data class CandidatePair(val detIdx: Int, val sqIdx: Int, val score: Float)
+    val pairs = ArrayList<CandidatePair>(detections.size * 4)
+
+    for (dIdx in detections.indices) {
+        val det = detections[dIdx]
+        if (det.classId !in 1..12) continue
+        val piece = PieceRecognizer.PIECE_CLASSES[det.classId - 1]
+
+        // Vertical base ratio inside upright bounding box (tall pieces anchor lower toward their base)
+        val verticalRatio = when (piece.type) {
+            PieceType.KING, PieceType.QUEEN -> 0.64f
+            PieceType.BISHOP -> 0.61f
+            PieceType.ROOK, PieceType.KNIGHT -> 0.58f
+            PieceType.PAWN -> 0.54f
+        }
+        val lateralHeightFactor = when (piece.type) {
+            PieceType.KING, PieceType.QUEEN -> 0.16f
+            PieceType.BISHOP, PieceType.ROOK, PieceType.KNIGHT -> 0.10f
+            PieceType.PAWN -> 0.04f
+        }
+
+        val rawGridX = ((det.x1 + det.x2) * 0.5f) / cellSize
+        val rawGridY = (det.y1 + (det.y2 - det.y1) * verticalRatio) / cellSize
+
+        // Compensate lateral lean toward the 3D camera X position when viewing from off-center
+        val lateralRay = ((camBx - rawGridX) / camBz.coerceAtLeast(3.5f)).coerceIn(-0.6f, 0.6f)
+        val gx = (rawGridX + lateralRay * lateralHeightFactor).coerceIn(0.01f, 7.99f)
+        val gy = rawGridY.coerceIn(0.01f, 7.99f)
+
+        val baseFile = gx.toInt().coerceIn(0, 7)
+        val baseTopRow = gy.toInt().coerceIn(0, 7)
+
+        // Evaluate nearby squares within a 3x3 neighborhood around (gx, gy)
+        for (dr in -1..1) {
+            val tr = baseTopRow + dr
+            if (tr !in 0..7) continue
+            for (df in -1..1) {
+                val f = baseFile + df
+                if (f !in 0..7) continue
+                val dx = gx - (f + 0.5f)
+                val dy = gy - (tr + 0.5f)
+                val distSq = dx * dx + dy * dy
+                if (distSq > 0.88f) continue // Max ~0.94 square distance
+                val spatialWeight = exp((-distSq / (2f * 0.38f * 0.38f)).toDouble()).toFloat()
+                val rank = 7 - tr
+                val sqIdx = rank * 8 + f
+                pairs.add(CandidatePair(dIdx, sqIdx, det.confidence * spatialWeight))
+            }
+        }
+    }
+
+    pairs.sortByDescending { it.score }
+    val usedDets = BooleanArray(detections.size)
+    val usedSquares = BooleanArray(64)
+    val result = ArrayList<AssignedSquareDetection>(min(64, detections.size))
+
+    for (p in pairs) {
+        if (!usedDets[p.detIdx] && !usedSquares[p.sqIdx]) {
+            usedDets[p.detIdx] = true
+            usedSquares[p.sqIdx] = true
+            result.add(AssignedSquareDetection(p.sqIdx, detections[p.detIdx]))
+        }
+    }
+    return result
 }
 
 /**
