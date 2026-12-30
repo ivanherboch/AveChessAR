@@ -1,6 +1,6 @@
 # AveChessAR v2.0 — Assistant d'Échecs & Réalité Augmentée 100 % Hors-Ligne (Android)
 
-Application Android **100 % hors-ligne** (aucune permission `INTERNET`, uniquement `CAMERA`) permettant de filmer un échiquier physique **déjà en cours de partie** (ou vide pour jouer directement en AR 3D), de projeter les meilleurs coups **Stockfish 17** en **Réalité Augmentée 3D**, et de coiffer tous les humains détectés de **chapeaux rouges 3D à 360°** avec capture photo HD.
+Application Android **100 % hors-ligne** (aucune permission `INTERNET`, uniquement `CAMERA`) permettant de filmer un échiquier physique **déjà en cours de partie** (ou vide pour jouer directement en AR 3D), de projeter les meilleurs coups **Stockfish 17** en **Réalité Augmentée 3D**, et de coiffer tous les humains détectés de **bonnets de Noël 3D à 360°** avec capture photo HD.
 
 ## Nouveautés majeures de la v2.0
 

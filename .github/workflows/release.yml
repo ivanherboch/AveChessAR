@@ -68,20 +68,20 @@ jobs:
         run: |
           NOTES="## AveChessAR ${TAG}
 
-          Application Android **100 % hors-ligne** (aucune permission \`INTERNET\`, uniquement \`CAMERA\`) d'assistance aux échecs en Réalité Augmentée 3D sur échiquier physique en cours de partie ou vide, avec chapeaux rouges 3D à 360° et capture photo AR HD.
+          Application Android **100 % hors-ligne** (aucune permission \`INTERNET\`, uniquement \`CAMERA\`) d'assistance aux échecs en Réalité Augmentée 3D sur échiquier physique en cours de partie ou vide, avec bonnets de Noël 3D à 360° et capture photo AR HD.
 
           ### Nouveautés & Architecture (\`${APK}\`)
-          - **Suivi 3D 60 FPS sans saut temporel** : propagation avant par flux optique pyramidal Lucas-Kanade depuis la trame clé IA (\`YOLO11s-pose\` FP16) jusqu'à la trame vidéo courante + filtre 1-Euro thread-safe.
+          - **Bonnets de Noël 3D 360° Multi-Échelle (SAHI)** : cône en velours rouge replié, bordure bouffante en fourrure blanche et pompon blanc 3D sur tous les humains détectés — de près comme à grande distance en foule ou partiellement masqués (\`YOLO11s-pose\` 480×480 FP32 + ML Kit + suivi optique 60 FPS).
+          - **Suivi Échiquier 3D 60 FPS sans saut temporel** : propagation avant par flux optique pyramidal Lucas-Kanade depuis la trame clé IA (\`YOLO11s-pose\` FP16) jusqu'à la trame vidéo courante + filtre 1-Euro thread-safe.
           - **Redressement Caméra (« Camera-Upright Warp ») & Auto-Orientation 4 Côtés** : les pièces 3D restent toujours droites pour \`YOLO11m\` FP16 (même en filmant du côté des Noirs), avec déduction automatique de l'orientation par parité de luminance des cases vides et score bayésien des camps.
-          - **Couplage Spatial Biparti & Parallaxe 3D** : compensation du centre optique 3D de la caméra et affectation globale 1-pièce-par-case évitant les collisions Dame/Roi sur les pions adjacents.
-          - **Stockfish 17 Natif (C++ NDK / NNUE) & Notation Française** : notation algébrique française authentique (\`Dh5+\`, \`Dxf7#\`, \`O-O\`), suite prévue (\`Suite : …\`), bouton \`2e : …\` pour afficher la flèche secondaire (\`MultiPV = 2\`) et réparation automatique des échecs impossibles.
-          - **Échiquier Virtuel AR 3D Jouable au Doigt** : sur un échiquier physique vide, touchez une pièce 3D virtuelle à l'écran pour la soulever, afficher ses cases légales sur le vrai plateau et jouer en AR (avec \`Annuler\`, \`Coup IA\` et \`Reset\`).
-          - **Chapeaux Rouges 3D 360° Ajustés au Crâne & Photo AR Complète** : géométrie crânienne 3D de profil/dos (\`YOLO11n-pose\` FP32 + ML Kit) et photo HD (\`Pictures/AveChessAR/\`) capturant toute la scène AR (pièces 3D, flèches, chapeaux 100 % opaques) avec bouton **Partager** hors-ligne.
+          - **Couplage Spatial Biparti & Parallaxe 3D** : compensation du centre optique 3D de la caméra et affectation globale 1-pièce-par-case.
+          - **Stockfish 17 Natif (C++ NDK / NNUE) & Notation Française** : notation algébrique française authentique (\`Dh5+\`, \`Dxf7#\`, \`O-O\`), suite prévue (\`Suite : …\`), bouton \`2e : …\` (\`MultiPV = 2\`) et réparation automatique des échecs impossibles.
+          - **Échiquier Virtuel AR 3D Jouable au Doigt & Photo AR Complète** : jouez en touchant les pièces 3D sur un plateau vide, et capturez toute la scène AR en HD (\`Pictures/AveChessAR/\`) avec bouton **Partager** hors-ligne.
 
           ### Installation sur Android
           1. Téléchargez \`${APK}\` depuis les assets ci-dessous.
           2. Ouvrez le fichier sur votre smartphone Android (autorisez l'installation depuis des sources inconnues si demandé).
-          3. Accordez la permission Caméra au lancement et filmez un échiquier physique (ou des personnes pour les chapeaux rouges AR)."
+          3. Accordez la permission Caméra au lancement et filmez un échiquier physique (ou des personnes pour les bonnets de Noël AR)."
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${APK}" --clobber

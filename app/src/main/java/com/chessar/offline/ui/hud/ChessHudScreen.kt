@@ -325,7 +325,7 @@ fun ChessHudScreen(controller: ChessArController) {
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (state.useFrontCamera) "Mode selfie — chapeaux AR" else state.statusMessage,
+                                text = if (state.useFrontCamera) "Mode selfie — bonnets de Noël AR" else state.statusMessage,
                                 color = Color.White,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,

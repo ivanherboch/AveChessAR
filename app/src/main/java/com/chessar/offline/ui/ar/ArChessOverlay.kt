@@ -595,96 +595,146 @@ private fun DrawScope.drawCornerLabel(text: String, x: Float, y: Float) {
 }
 
 private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinateMapper) {
-    val pivot = mapper.imageToScreen(Point2D(head.centerX, head.topY + head.height * 0.11f))
-    val brimW = (head.width * mapper.scale * 1.38f).coerceIn(24f, size.width * 0.85f)
-    val brimH = (brimW * 0.22f).coerceAtLeast(6f)
-    val crownW = brimW * 0.66f
-    val crownH = (head.height * mapper.scale * 0.62f).coerceIn(15f, size.height * 0.42f)
+    val pivot = mapper.imageToScreen(Point2D(head.centerX, head.topY + head.height * 0.12f))
+    val cuffW = (head.width * mapper.scale * 1.16f).coerceIn(20f, size.width * 0.82f)
+    val cuffH = (cuffW * 0.27f).coerceAtLeast(5.5f)
+    val hatH = (cuffW * 0.88f).coerceIn(16f, size.height * 0.44f)
 
     rotate(degrees = -head.rollDegrees, pivot = pivot) {
         val cx = pivot.x
         val by = pivot.y
 
+        // 1. Soft forehead contact shadow beneath the fluffy white fur cuff
         drawOval(
-            color = Color.Black.copy(alpha = 0.32f),
-            topLeft = Offset(cx - brimW * 0.44f, by - brimH * 0.02f),
-            size = Size(brimW * 0.88f, brimH * 0.62f)
+            color = Color.Black.copy(alpha = 0.30f),
+            topLeft = Offset(cx - cuffW * 0.48f, by - cuffH * 0.04f),
+            size = Size(cuffW * 0.96f, cuffH * 0.70f)
         )
 
-        drawOval(
-            color = Color(0xFF6B0F0F),
-            topLeft = Offset(cx - brimW * 0.5f, by - brimH * 0.42f),
-            size = Size(brimW, brimH)
-        )
-        drawOval(
-            brush = Brush.horizontalGradient(
-                colors = listOf(Color(0xFF991B1B), Color(0xFFDC2626), Color(0xFFB91C1C), Color(0xFF7F1D1D)),
-                startX = cx - brimW * 0.5f,
-                endX = cx + brimW * 0.5f
-            ),
-            topLeft = Offset(cx - brimW * 0.5f, by - brimH * 0.50f),
-            size = Size(brimW, brimH * 0.94f)
-        )
-
-        val crownPath = Path().apply {
-            moveTo(cx - crownW * 0.52f, by - brimH * 0.04f)
+        // 2. 100% OPAQUE sculpted crimson velvet Santa cone + drooping right fold
+        val conePath = Path().apply {
+            moveTo(cx - cuffW * 0.45f, by - cuffH * 0.05f)
+            // Left velvet dome rising to rounded peak
             cubicTo(
-                cx - crownW * 0.54f, by - crownH * 0.65f,
-                cx - crownW * 0.38f, by - crownH * 1.02f,
-                cx - crownW * 0.16f, by - crownH * 0.96f
+                cx - cuffW * 0.50f, by - hatH * 0.64f,
+                cx - cuffW * 0.26f, by - hatH * 1.02f,
+                cx - cuffW * 0.02f, by - hatH * 0.96f
             )
-            quadraticTo(cx, by - crownH * 0.84f, cx + crownW * 0.16f, by - crownH * 0.96f)
+            // Upper drooping tail sweeping down toward right pom-pom
             cubicTo(
-                cx + crownW * 0.38f, by - crownH * 1.02f,
-                cx + crownW * 0.54f, by - crownH * 0.65f,
-                cx + crownW * 0.52f, by - brimH * 0.04f
+                cx + cuffW * 0.28f, by - hatH * 0.92f,
+                cx + cuffW * 0.57f, by - hatH * 0.56f,
+                cx + cuffW * 0.64f, by - hatH * 0.12f
             )
-            quadraticTo(cx, by + brimH * 0.22f, cx - crownW * 0.52f, by - brimH * 0.04f)
+            // Pom-pom attachment neck
+            lineTo(cx + cuffW * 0.52f, by - hatH * 0.07f)
+            // Inner underside of drooping fold returning to right crease
+            quadraticTo(
+                cx + cuffW * 0.44f, by - hatH * 0.36f,
+                cx + cuffW * 0.35f, by - hatH * 0.48f
+            )
+            // Right side descending behind white fur cuff
+            quadraticTo(
+                cx + cuffW * 0.45f, by - hatH * 0.25f,
+                cx + cuffW * 0.43f, by - cuffH * 0.05f
+            )
             close()
         }
         drawPath(
-            path = crownPath,
+            path = conePath,
             brush = Brush.horizontalGradient(
                 colors = listOf(Color(0xFFB91C1C), Color(0xFFEF4444), Color(0xFFDC2626), Color(0xFF881313)),
-                startX = cx - crownW * 0.55f,
-                endX = cx + crownW * 0.55f
+                startX = cx - cuffW * 0.50f,
+                endX = cx + cuffW * 0.65f
             )
         )
         drawPath(
-            path = crownPath,
-            color = Color(0xFF6B0F0F),
-            style = Stroke(width = (brimW * 0.018f).coerceIn(1.2f, 3.5f), join = StrokeJoin.Round)
+            path = conePath,
+            color = Color(0xFF7F1D1D),
+            style = Stroke(width = (cuffW * 0.018f).coerceIn(1.2f, 3.5f), join = StrokeJoin.Round)
         )
 
-        val bandH = (crownH * 0.19f).coerceAtLeast(3.5f)
-        val bandTop = by - bandH - brimH * 0.01f
-        val bandPath = Path().apply {
-            moveTo(cx - crownW * 0.52f, bandTop)
-            quadraticTo(cx, bandTop + bandH * 0.48f, cx + crownW * 0.52f, bandTop)
-            lineTo(cx + crownW * 0.52f, bandTop + bandH)
-            quadraticTo(cx, bandTop + bandH * 1.48f, cx - crownW * 0.52f, bandTop + bandH)
-            close()
+        // 2b. Fabric fold crease where the drooping tail bends over the cone
+        val foldPath = Path().apply {
+            moveTo(cx + cuffW * 0.10f, by - hatH * 0.64f)
+            quadraticTo(
+                cx + cuffW * 0.26f, by - hatH * 0.56f,
+                cx + cuffW * 0.35f, by - hatH * 0.48f
+            )
         }
-        drawPath(bandPath, color = Color(0xFF0F172A))
-
-        val buckleW = bandH * 1.15f
-        val buckleX = cx - crownW * 0.24f
-        val buckleY = bandTop + bandH * 0.20f
-        drawRect(
-            color = Color(0xFFFBBF24),
-            topLeft = Offset(buckleX, buckleY),
-            size = Size(buckleW, bandH * 0.82f),
-            style = Stroke(width = (bandH * 0.22f).coerceIn(1.2f, 4f))
+        drawPath(
+            path = foldPath,
+            color = Color(0xFF7F1D1D),
+            style = Stroke(width = (cuffW * 0.024f).coerceIn(1.2f, 4.2f), cap = StrokeCap.Round)
         )
 
+        // 2c. Soft velvet highlight along left arch
         val shinePath = Path().apply {
-            moveTo(cx - crownW * 0.30f, by - crownH * 0.78f)
-            quadraticTo(cx - crownW * 0.35f, by - crownH * 0.50f, cx - crownW * 0.30f, by - crownH * 0.28f)
+            moveTo(cx - cuffW * 0.31f, by - cuffH * 0.45f)
+            quadraticTo(
+                cx - cuffW * 0.34f, by - hatH * 0.55f,
+                cx - cuffW * 0.12f, by - hatH * 0.80f
+            )
         }
         drawPath(
             path = shinePath,
             color = Color.White.copy(alpha = 0.24f),
-            style = Stroke(width = (crownW * 0.055f).coerceIn(1.4f, 8f), cap = StrokeCap.Round)
+            style = Stroke(width = (cuffW * 0.055f).coerceIn(1.4f, 8f), cap = StrokeCap.Round)
+        )
+
+        // 3. 100% OPAQUE fluffy 3D snow-white fur cuff ("bordure en fourrure blanche") arching across forehead
+        val numPuffs = 7
+        for (pass in 0..2) {
+            for (i in 0 until numPuffs) {
+                val u = i.toFloat() / (numPuffs - 1)
+                val arch = 4f * u * (1f - u)
+                val px = cx + (u - 0.5f) * cuffW * 0.84f
+                val py = by - arch * cuffH * 0.22f
+                val pr = cuffH * (0.48f + 0.08f * arch)
+                when (pass) {
+                    0 -> drawCircle(
+                        color = Color(0xFF94A3B8),
+                        radius = (pr * 1.07f).coerceAtLeast(2f),
+                        center = Offset(px, py + cuffH * 0.07f)
+                    )
+                    1 -> drawCircle(
+                        color = Color(0xFFE2E8F0),
+                        radius = (pr * 0.98f).coerceAtLeast(1.8f),
+                        center = Offset(px, py + cuffH * 0.03f)
+                    )
+                    else -> drawCircle(
+                        color = Color.White,
+                        radius = (pr * 0.88f).coerceAtLeast(1.5f),
+                        center = Offset(px, py - cuffH * 0.05f)
+                    )
+                }
+            }
+        }
+
+        // 4. 100% OPAQUE fluffy 3D snow-white pom-pom hanging in front at the drooping tip
+        val pomX = cx + cuffW * 0.60f
+        val pomY = by - hatH * 0.06f
+        val pomR = (cuffW * 0.16f).coerceAtLeast(3.5f)
+        drawCircle(
+            color = Color(0xFF94A3B8),
+            radius = pomR * 1.06f,
+            center = Offset(pomX, pomY + pomR * 0.10f)
+        )
+        for (a in 0 until 8) {
+            val rad = (a * Math.PI / 4.0)
+            val ox = (kotlin.math.cos(rad) * pomR * 0.34f).toFloat()
+            val oy = (kotlin.math.sin(rad) * pomR * 0.34f).toFloat()
+            val puffCol = if (oy > pomR * 0.06f) Color(0xFFE2E8F0) else Color.White
+            drawCircle(
+                color = puffCol,
+                radius = (pomR * 0.74f).coerceAtLeast(1.8f),
+                center = Offset(pomX + ox, pomY + oy)
+            )
+        }
+        drawCircle(
+            color = Color.White,
+            radius = (pomR * 0.58f).coerceAtLeast(1.4f),
+            center = Offset(pomX - pomR * 0.16f, pomY - pomR * 0.16f)
         )
     }
 }

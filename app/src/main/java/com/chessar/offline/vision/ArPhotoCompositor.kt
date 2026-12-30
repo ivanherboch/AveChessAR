@@ -365,109 +365,130 @@ object ArPhotoCompositor {
 
     private fun drawRedHatOnCanvas(canvas: Canvas, head: DetectedHead, imgW: Float, imgH: Float) {
         val cx = head.centerX
-        val by = head.topY + head.height * 0.11f
-        val brimW = (head.width * 1.38f).coerceIn(20f, imgW * 0.85f)
-        val brimH = (brimW * 0.22f).coerceAtLeast(5f)
-        val crownW = brimW * 0.66f
-        val crownH = (head.height * 0.62f).coerceIn(12f, imgH * 0.42f)
+        val by = head.topY + head.height * 0.12f
+        val cuffW = (head.width * 1.16f).coerceIn(18f, imgW * 0.82f)
+        val cuffH = (cuffW * 0.27f).coerceAtLeast(5f)
+        val hatH = (cuffW * 0.88f).coerceIn(14f, imgH * 0.44f)
 
         canvas.save()
         canvas.rotate(-head.rollDegrees, cx, by)
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        // 1. Subtle forehead contact shadow tucked tightly under the front brim
+        // 1. Soft forehead contact shadow beneath the fluffy white fur cuff
         paint.style = Paint.Style.FILL
         paint.shader = null
-        paint.color = Color.argb(82, 0, 0, 0)
+        paint.color = Color.argb(76, 0, 0, 0)
         canvas.drawOval(
-            RectF(cx - brimW * 0.44f, by - brimH * 0.02f, cx + brimW * 0.44f, by + brimH * 0.60f),
+            RectF(cx - cuffW * 0.48f, by - cuffH * 0.04f, cx + cuffW * 0.48f, by + cuffH * 0.66f),
             paint
         )
 
-        // 2. 100% OPAQUE curved crimson brim
-        paint.alpha = 255
-        paint.shader = null
-        paint.color = 0xFF6B0F0F.toInt()
-        canvas.drawOval(
-            RectF(cx - brimW * 0.5f, by - brimH * 0.42f, cx + brimW * 0.5f, by + brimH * 0.58f),
-            paint
-        )
-
-        val brimRect = RectF(cx - brimW * 0.5f, by - brimH * 0.50f, cx + brimW * 0.5f, by + brimH * 0.44f)
-        paint.alpha = 255
-        paint.shader = LinearGradient(
-            cx - brimW * 0.5f, by, cx + brimW * 0.5f, by,
-            intArrayOf(0xFF991B1B.toInt(), 0xFFDC2626.toInt(), 0xFFB91C1C.toInt(), 0xFF7F1D1D.toInt()),
-            null, Shader.TileMode.CLAMP
-        )
-        canvas.drawOval(brimRect, paint)
-
-        // 3. 100% OPAQUE sculpted crimson crown sitting cleanly OVER the back of the brim
-        val crownPath = Path().apply {
-            moveTo(cx - crownW * 0.52f, by - brimH * 0.04f)
+        // 2. 100% OPAQUE sculpted crimson velvet Santa cone + drooping right fold
+        val conePath = Path().apply {
+            moveTo(cx - cuffW * 0.45f, by - cuffH * 0.05f)
             cubicTo(
-                cx - crownW * 0.54f, by - crownH * 0.65f,
-                cx - crownW * 0.38f, by - crownH * 1.02f,
-                cx - crownW * 0.16f, by - crownH * 0.96f
+                cx - cuffW * 0.50f, by - hatH * 0.64f,
+                cx - cuffW * 0.26f, by - hatH * 1.02f,
+                cx - cuffW * 0.02f, by - hatH * 0.96f
             )
-            quadTo(cx, by - crownH * 0.84f, cx + crownW * 0.16f, by - crownH * 0.96f)
             cubicTo(
-                cx + crownW * 0.38f, by - crownH * 1.02f,
-                cx + crownW * 0.54f, by - crownH * 0.65f,
-                cx + crownW * 0.52f, by - brimH * 0.04f
+                cx + cuffW * 0.28f, by - hatH * 0.92f,
+                cx + cuffW * 0.57f, by - hatH * 0.56f,
+                cx + cuffW * 0.64f, by - hatH * 0.12f
             )
-            quadTo(cx, by + brimH * 0.22f, cx - crownW * 0.52f, by - brimH * 0.04f)
+            lineTo(cx + cuffW * 0.52f, by - hatH * 0.07f)
+            quadTo(
+                cx + cuffW * 0.44f, by - hatH * 0.36f,
+                cx + cuffW * 0.35f, by - hatH * 0.48f
+            )
+            quadTo(
+                cx + cuffW * 0.45f, by - hatH * 0.25f,
+                cx + cuffW * 0.43f, by - cuffH * 0.05f
+            )
             close()
         }
         paint.style = Paint.Style.FILL
         paint.alpha = 255
         paint.shader = LinearGradient(
-            cx - crownW * 0.55f, by, cx + crownW * 0.55f, by,
+            cx - cuffW * 0.50f, by, cx + cuffW * 0.65f, by,
             intArrayOf(0xFFB91C1C.toInt(), 0xFFEF4444.toInt(), 0xFFDC2626.toInt(), 0xFF881313.toInt()),
             null, Shader.TileMode.CLAMP
         )
-        canvas.drawPath(crownPath, paint)
+        canvas.drawPath(conePath, paint)
 
         paint.shader = null
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = (brimW * 0.018f).coerceIn(1.1f, 4.5f)
-        paint.color = 0xFF6B0F0F.toInt()
-        canvas.drawPath(crownPath, paint)
-
-        // 4. 100% OPAQUE dark ribbon band + gold buckle
-        val bandH = (crownH * 0.19f).coerceAtLeast(3f)
-        val bandTop = by - bandH - brimH * 0.01f
-        val bandPath = Path().apply {
-            moveTo(cx - crownW * 0.52f, bandTop)
-            quadTo(cx, bandTop + bandH * 0.48f, cx + crownW * 0.52f, bandTop)
-            lineTo(cx + crownW * 0.52f, bandTop + bandH)
-            quadTo(cx, bandTop + bandH * 1.48f, cx - crownW * 0.52f, bandTop + bandH)
-            close()
-        }
-        paint.style = Paint.Style.FILL
-        paint.alpha = 255
-        paint.color = 0xFF0F172A.toInt()
-        canvas.drawPath(bandPath, paint)
-
-        val buckleW = bandH * 1.15f
-        val buckleX = cx - crownW * 0.24f
-        val buckleY = bandTop + bandH * 0.20f
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = (bandH * 0.22f).coerceIn(1.1f, 5f)
-        paint.color = 0xFFFBBF24.toInt()
-        canvas.drawRect(buckleX, buckleY, buckleX + buckleW, buckleY + bandH * 0.82f, paint)
-
-        // 5. Subtle glossy highlight on the left side of the crown
-        val shinePath = Path().apply {
-            moveTo(cx - crownW * 0.30f, by - crownH * 0.78f)
-            quadTo(cx - crownW * 0.35f, by - crownH * 0.50f, cx - crownW * 0.30f, by - crownH * 0.28f)
-        }
-        paint.style = Paint.Style.STROKE
+        paint.strokeJoin = Paint.Join.ROUND
         paint.strokeCap = Paint.Cap.ROUND
-        paint.strokeWidth = (crownW * 0.055f).coerceIn(1.2f, 7f)
+        paint.strokeWidth = (cuffW * 0.018f).coerceIn(1.1f, 4.2f)
+        paint.color = 0xFF7F1D1D.toInt()
+        canvas.drawPath(conePath, paint)
+
+        // 2b. Fabric fold crease where the drooping tail bends over the cone
+        val foldPath = Path().apply {
+            moveTo(cx + cuffW * 0.10f, by - hatH * 0.64f)
+            quadTo(
+                cx + cuffW * 0.26f, by - hatH * 0.56f,
+                cx + cuffW * 0.35f, by - hatH * 0.48f
+            )
+        }
+        paint.strokeWidth = (cuffW * 0.024f).coerceIn(1.1f, 4.5f)
+        paint.color = 0xFF7F1D1D.toInt()
+        canvas.drawPath(foldPath, paint)
+
+        // 2c. Soft velvet highlight along left arch
+        val shinePath = Path().apply {
+            moveTo(cx - cuffW * 0.31f, by - cuffH * 0.45f)
+            quadTo(
+                cx - cuffW * 0.34f, by - hatH * 0.55f,
+                cx - cuffW * 0.12f, by - hatH * 0.80f
+            )
+        }
+        paint.strokeWidth = (cuffW * 0.055f).coerceIn(1.2f, 7.5f)
         paint.color = Color.argb(62, 255, 255, 255)
         canvas.drawPath(shinePath, paint)
+
+        // 3. 100% OPAQUE fluffy 3D snow-white fur cuff ("bordure en fourrure blanche") arching across forehead
+        paint.style = Paint.Style.FILL
+        paint.alpha = 255
+        val numPuffs = 7
+        for (pass in 0..2) {
+            paint.color = when (pass) {
+                0 -> 0xFF94A3B8.toInt()
+                1 -> 0xFFE2E8F0.toInt()
+                else -> Color.WHITE
+            }
+            for (i in 0 until numPuffs) {
+                val u = i.toFloat() / (numPuffs - 1)
+                val arch = 4f * u * (1f - u)
+                val px = cx + (u - 0.5f) * cuffW * 0.84f
+                val py = by - arch * cuffH * 0.22f
+                val pr = cuffH * (0.48f + 0.08f * arch)
+                val (dy, rScale) = when (pass) {
+                    0 -> (cuffH * 0.07f) to 1.07f
+                    1 -> (cuffH * 0.03f) to 0.98f
+                    else -> (-cuffH * 0.05f) to 0.88f
+                }
+                canvas.drawCircle(px, py + dy, (pr * rScale).coerceAtLeast(1.4f), paint)
+            }
+        }
+
+        // 4. 100% OPAQUE fluffy 3D snow-white pom-pom hanging in front at the drooping tip
+        val pomX = cx + cuffW * 0.60f
+        val pomY = by - hatH * 0.06f
+        val pomR = (cuffW * 0.16f).coerceAtLeast(3.2f)
+        paint.color = 0xFF94A3B8.toInt()
+        canvas.drawCircle(pomX, pomY + pomR * 0.10f, pomR * 1.06f, paint)
+        for (a in 0 until 8) {
+            val rad = (a * Math.PI / 4.0)
+            val ox = (cos(rad) * pomR * 0.34).toFloat()
+            val oy = (sin(rad) * pomR * 0.34).toFloat()
+            paint.color = if (oy > pomR * 0.06f) 0xFFE2E8F0.toInt() else Color.WHITE
+            canvas.drawCircle(pomX + ox, pomY + oy, (pomR * 0.74f).coerceAtLeast(1.6f), paint)
+        }
+        paint.color = Color.WHITE
+        canvas.drawCircle(pomX - pomR * 0.16f, pomY - pomR * 0.16f, (pomR * 0.58f).coerceAtLeast(1.2f), paint)
 
         canvas.restore()
     }
