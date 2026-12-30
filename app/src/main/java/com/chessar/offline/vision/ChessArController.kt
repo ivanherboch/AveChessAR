@@ -190,17 +190,21 @@ class ChessArController(private val context: Context) {
                 )
             }
 
-            // 2b. Full-scene HD AR Photo Capture (includes 3D chess AR overlay + all red hats!)
+            // 2b. Full-scene HD AR Photo Capture (runs exhaustive multi-scale SAHI head sweep + 3D chess AR!)
             if (photoCaptureRequested.compareAndSet(true, false)) {
                 val photoBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
                 val snap = _uiState.value
-                val snapshotHeads = flowHeads.ifEmpty { snap.detectedHeads }
                 _uiState.update { it.copy(photoFlashCounter = it.photoFlashCounter + 1) }
                 scope.launch(Dispatchers.IO) {
+                    val exhaustiveHeads = runCatching {
+                        heads.detectAndUpdateTracks(photoBmp, System.currentTimeMillis(), exhaustive = true)
+                    }.getOrDefault(emptyList()).ifEmpty { flowHeads.ifEmpty { snap.detectedHeads } }
+                    _uiState.update { it.copy(detectedHeads = exhaustiveHeads) }
+
                     val saved = ArPhotoCompositor.saveFullArPhoto(
                         context = context,
                         cameraBitmap = photoBmp,
-                        heads = snapshotHeads,
+                        heads = exhaustiveHeads,
                         boardCorners = if (snap.useFrontCamera) null else snap.boardCorners,
                         analysis = snap.analysis,
                         isSimulatedBoard = snap.isSimulatedBoard,

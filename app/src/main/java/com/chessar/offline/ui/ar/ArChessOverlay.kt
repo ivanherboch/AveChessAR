@@ -140,8 +140,8 @@ fun ArChessOverlay(
         if (frameWidth <= 1 || frameHeight <= 1) return@Canvas
         val mapper = PreviewCoordinateMapper(frameWidth, frameHeight, size.width, size.height)
 
-        // 0. 3D Crimson AR Hats on every detected human head
-        for (head in detectedHeads) {
+        // 0. 3D Crimson AR Hats on every detected human head (depth-sorted far-to-near)
+        for (head in detectedHeads.sortedBy { it.width }) {
             drawRedArHat(head, mapper)
         }
 
@@ -596,10 +596,10 @@ private fun DrawScope.drawCornerLabel(text: String, x: Float, y: Float) {
 
 private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinateMapper) {
     val pivot = mapper.imageToScreen(Point2D(head.centerX, head.topY + head.height * 0.11f))
-    val brimW = (head.width * mapper.scale * 1.38f).coerceIn(64f, size.width * 0.85f)
-    val brimH = (brimW * 0.22f).coerceAtLeast(16f)
+    val brimW = (head.width * mapper.scale * 1.38f).coerceIn(24f, size.width * 0.85f)
+    val brimH = (brimW * 0.22f).coerceAtLeast(6f)
     val crownW = brimW * 0.66f
-    val crownH = (head.height * mapper.scale * 0.62f).coerceIn(40f, size.height * 0.42f)
+    val crownH = (head.height * mapper.scale * 0.62f).coerceIn(15f, size.height * 0.42f)
 
     rotate(degrees = -head.rollDegrees, pivot = pivot) {
         val cx = pivot.x
@@ -653,10 +653,10 @@ private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinate
         drawPath(
             path = crownPath,
             color = Color(0xFF6B0F0F),
-            style = Stroke(width = 2.5f, join = StrokeJoin.Round)
+            style = Stroke(width = (brimW * 0.018f).coerceIn(1.2f, 3.5f), join = StrokeJoin.Round)
         )
 
-        val bandH = (crownH * 0.18f).coerceAtLeast(8f)
+        val bandH = (crownH * 0.19f).coerceAtLeast(3.5f)
         val bandTop = by - bandH - brimH * 0.01f
         val bandPath = Path().apply {
             moveTo(cx - crownW * 0.52f, bandTop)
@@ -674,7 +674,7 @@ private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinate
             color = Color(0xFFFBBF24),
             topLeft = Offset(buckleX, buckleY),
             size = Size(buckleW, bandH * 0.82f),
-            style = Stroke(width = 3.2f)
+            style = Stroke(width = (bandH * 0.22f).coerceIn(1.2f, 4f))
         )
 
         val shinePath = Path().apply {
@@ -684,7 +684,7 @@ private fun DrawScope.drawRedArHat(head: DetectedHead, mapper: PreviewCoordinate
         drawPath(
             path = shinePath,
             color = Color.White.copy(alpha = 0.24f),
-            style = Stroke(width = (crownW * 0.055f).coerceIn(3f, 8f), cap = StrokeCap.Round)
+            style = Stroke(width = (crownW * 0.055f).coerceIn(1.4f, 8f), cap = StrokeCap.Round)
         )
     }
 }

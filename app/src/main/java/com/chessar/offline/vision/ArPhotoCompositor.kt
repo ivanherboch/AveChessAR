@@ -78,8 +78,8 @@ object ArPhotoCompositor {
             }
         }
 
-        // 2. Draw 100%-opaque 3D crimson AR hats on every detected human
-        for (head in heads) {
+        // 2. Draw 100%-opaque 3D crimson AR hats on every detected human (depth-sorted far-to-near)
+        for (head in heads.sortedBy { it.width }) {
             drawRedHatOnCanvas(canvas, head, imgW, imgH)
         }
 
@@ -366,10 +366,10 @@ object ArPhotoCompositor {
     private fun drawRedHatOnCanvas(canvas: Canvas, head: DetectedHead, imgW: Float, imgH: Float) {
         val cx = head.centerX
         val by = head.topY + head.height * 0.11f
-        val brimW = (head.width * 1.38f).coerceIn(48f, imgW * 0.85f)
-        val brimH = (brimW * 0.22f).coerceAtLeast(13f)
+        val brimW = (head.width * 1.38f).coerceIn(20f, imgW * 0.85f)
+        val brimH = (brimW * 0.22f).coerceAtLeast(5f)
         val crownW = brimW * 0.66f
-        val crownH = (head.height * 0.62f).coerceIn(30f, imgH * 0.42f)
+        val crownH = (head.height * 0.62f).coerceIn(12f, imgH * 0.42f)
 
         canvas.save()
         canvas.rotate(-head.rollDegrees, cx, by)
@@ -431,12 +431,12 @@ object ArPhotoCompositor {
 
         paint.shader = null
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = (brimW * 0.015f).coerceIn(2f, 4.5f)
+        paint.strokeWidth = (brimW * 0.018f).coerceIn(1.1f, 4.5f)
         paint.color = 0xFF6B0F0F.toInt()
         canvas.drawPath(crownPath, paint)
 
         // 4. 100% OPAQUE dark ribbon band + gold buckle
-        val bandH = (crownH * 0.18f).coerceAtLeast(7f)
+        val bandH = (crownH * 0.19f).coerceAtLeast(3f)
         val bandTop = by - bandH - brimH * 0.01f
         val bandPath = Path().apply {
             moveTo(cx - crownW * 0.52f, bandTop)
@@ -454,7 +454,7 @@ object ArPhotoCompositor {
         val buckleX = cx - crownW * 0.24f
         val buckleY = bandTop + bandH * 0.20f
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = (bandH * 0.20f).coerceIn(2.5f, 5f)
+        paint.strokeWidth = (bandH * 0.22f).coerceIn(1.1f, 5f)
         paint.color = 0xFFFBBF24.toInt()
         canvas.drawRect(buckleX, buckleY, buckleX + buckleW, buckleY + bandH * 0.82f, paint)
 
@@ -465,7 +465,7 @@ object ArPhotoCompositor {
         }
         paint.style = Paint.Style.STROKE
         paint.strokeCap = Paint.Cap.ROUND
-        paint.strokeWidth = (crownW * 0.055f).coerceIn(2.5f, 7f)
+        paint.strokeWidth = (crownW * 0.055f).coerceIn(1.2f, 7f)
         paint.color = Color.argb(62, 255, 255, 255)
         canvas.drawPath(shinePath, paint)
 

@@ -361,4 +361,72 @@ class ChessArPipelineTest {
         assertTrue("Sanitizer should auto-repair medium-confidence impossible check via runner-up Knight", repaired.isValid)
         assertEquals(Piece(PieceColor.BLACK, PieceType.KNIGHT), repaired.board[Square.fromAlgebraic("e4")!!])
     }
+
+    @Test
+    fun multiScalePoseRecoversDistantChildAndPillarOccludedPersonWhileRejectingReflectionAndDuplicates() {
+        // 1. Distant small child (boxW = 39.4 px < 45 px!) must never throw IllegalArgumentException and scales proportionally
+        val childKpts = arrayOf(
+            com.chessar.offline.vision.PoseKeypoint(221.1f, 472.8f, 0.71f),
+            com.chessar.offline.vision.PoseKeypoint(219.7f, 470.8f, 0.21f),
+            com.chessar.offline.vision.PoseKeypoint(218.9f, 471.2f, 0.80f),
+            com.chessar.offline.vision.PoseKeypoint(213.3f, 472.9f, 0.08f),
+            com.chessar.offline.vision.PoseKeypoint(211.9f, 473.7f, 0.89f),
+            com.chessar.offline.vision.PoseKeypoint(213.2f, 482.1f, 0.91f),
+            com.chessar.offline.vision.PoseKeypoint(212.7f, 484.8f, 0.99f)
+        )
+        val childHead = com.chessar.offline.vision.extractHeadFromPose(200.8f, 459.2f, 240.2f, 565.0f, childKpts)
+        assertNotNull("Distant child must produce a valid head without coerceIn crash", childHead)
+        assertTrue("Child head width (${childHead!!.width}) must scale naturally (16..22 px)", childHead.width in 16f..22f)
+
+        // 2. Pillar-occluded person (rawScore = 0.21 < 0.28, strong face + shoulder kpts) vs blurry glass reflection (low face kpts)
+        val output = Array(26) { FloatArray(2) }
+        // Anchor 0: Woman behind pillar (rawScore = 0.21, nose=0.92, eyes=0.78/0.90, ear=0.72, shoulders=0.89/0.96)
+        output[0][0] = 500f; output[1][0] = 432f; output[2][0] = 50f; output[3][0] = 96f; output[4][0] = 0.21f
+        val pillarKpts = floatArrayOf(
+            498.4f, 402.3f, 0.92f,
+            500.2f, 399.3f, 0.78f,
+            495.0f, 400.0f, 0.90f,
+            503.0f, 400.4f, 0.36f,
+            490.3f, 402.3f, 0.72f,
+            510.3f, 418.4f, 0.89f,
+            488.3f, 418.7f, 0.96f
+        )
+        for (i in pillarKpts.indices) output[5 + i][0] = pillarKpts[i]
+
+        // Anchor 1: Blurry glass wall reflection (rawScore = 0.21, nose/eyes < 0.20, shoulders = 0.72)
+        output[0][1] = 135f; output[1][1] = 428f; output[2][1] = 38f; output[3][1] = 70f; output[4][1] = 0.21f
+        val reflKpts = floatArrayOf(
+            135f, 402f, 0.12f,
+            134f, 400f, 0.08f,
+            136f, 400f, 0.15f,
+            128f, 402f, 0.35f,
+            142f, 402f, 0.40f,
+            124f, 418f, 0.72f,
+            146f, 418f, 0.74f
+        )
+        for (i in reflKpts.indices) output[5 + i][1] = reflKpts[i]
+
+        val decoded = com.chessar.offline.vision.decodePoseTileCandidates(
+            output = output, scale = 1f, padX = 0, padY = 0,
+            tileX0 = 0, tileY0 = 0, tileW = 1080, tileH = 1440, imgW = 1080, imgH = 1440, isFullFrame = false
+        )
+        assertEquals("Only the pillar-occluded human (not the blurry reflection) must be recovered", 1, decoded.size)
+        assertEquals(495f, decoded[0].head.centerX, 6f)
+
+        // 3. Multi-scale deduplication merges cross-tile duplicates while preserving adjacent crowd members
+        val dupFromFull = com.chessar.offline.vision.ScoredPersonHead(
+            score = 0.31f, x1 = 158f, y1 = 367f, x2 = 231f, y2 = 570f,
+            head = com.chessar.offline.vision.DetectedHead(188.7f, 378.9f, 20f, 23f, 0f)
+        )
+        val sharpFromZoom = com.chessar.offline.vision.ScoredPersonHead(
+            score = 0.81f, x1 = 164f, y1 = 394f, x2 = 215f, y2 = 552f,
+            head = com.chessar.offline.vision.DetectedHead(189.7f, 394.9f, 20.7f, 23.8f, 0f)
+        )
+        val neighborChild = com.chessar.offline.vision.ScoredPersonHead(
+            score = 0.73f, x1 = 201f, y1 = 459f, x2 = 240f, y2 = 565f,
+            head = childHead
+        )
+        val merged = com.chessar.offline.vision.deduplicateMultiScalePersonHeads(listOf(dupFromFull, sharpFromZoom, neighborChild))
+        assertEquals("Cross-tile duplicate must merge while adjacent child remains distinct", 2, merged.size)
+    }
 }
