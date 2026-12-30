@@ -429,4 +429,40 @@ class ChessArPipelineTest {
         val merged = com.chessar.offline.vision.deduplicateMultiScalePersonHeads(listOf(dupFromFull, sharpFromZoom, neighborChild))
         assertEquals("Cross-tile duplicate must merge while adjacent child remains distinct", 2, merged.size)
     }
+
+    @Test
+    fun headTrackManagerNeverFlickersAcrossSlowInferenceAlternatingTilesOrBriefMotionBlur() {
+        val mgr = com.chessar.offline.vision.HumanHeadTrackManager()
+        val frameW = 1080f
+        val frameH = 1440f
+        val fullRegion = listOf(com.chessar.offline.vision.ScannedHeadRegion(0, 0, 1080, 1440, isFullFrame = true))
+        val rightZoomTile = listOf(com.chessar.offline.vision.ScannedHeadRegion(600, 230, 1080, 860, isFullFrame = false))
+
+        // 1. AI pass finishes at doneMs = 1950 ms (even if frame capture began 950 ms earlier at t = 1000 ms)
+        val personLeft = com.chessar.offline.vision.DetectedHead(220f, 340f, 120f, 138f, 0f)
+        val afterAi = mgr.reconcileDetections(listOf(personLeft), doneMs = 1950L, frameW, frameH, fullRegion, exhaustive = false)
+        assertEquals(1, afterAi.size)
+
+        // 2. Next 60 FPS camera frames arrive 16 ms, 400 ms, and 900 ms later -> hat MUST remain visible!
+        assertEquals(1, mgr.applyOpticalFlowShifts(listOf(2f to -1f), nowMs = 1966L, frameW, frameH).size)
+        assertEquals(1, mgr.applyOpticalFlowShifts(listOf(3f to 0f), nowMs = 2350L, frameW, frameH).size)
+
+        // 3. Odd live tick scans ONLY the right-side zoom tile (empty there) -> left person MUST NOT be penalized or dropped!
+        val afterUnrelatedTile = mgr.reconcileDetections(emptyList(), doneMs = 2500L, frameW, frameH, rightZoomTile, exhaustive = false)
+        assertEquals("Scanning right zoom tile must never drop tracked person on the left", 1, afterUnrelatedTile.size)
+
+        // 4. Two blurry full-frame passes during fast 360-degree head turn -> hat STILL persists smoothly without blinking!
+        assertEquals(1, mgr.reconcileDetections(emptyList(), doneMs = 2750L, frameW, frameH, fullRegion, exhaustive = false).size)
+        assertEquals(1, mgr.reconcileDetections(emptyList(), doneMs = 3000L, frameW, frameH, fullRegion, exhaustive = false).size)
+
+        // 5. Re-detected on 3rd pass -> resets missed counter and stays rock-solid
+        val turnedBackHead = com.chessar.offline.vision.DetectedHead(232f, 338f, 118f, 136f, 0f)
+        assertEquals(1, mgr.reconcileDetections(listOf(turnedBackHead), doneMs = 3250L, frameW, frameH, fullRegion, exhaustive = false).size)
+
+        // 6. Person genuinely leaves the scene -> after 3 empty full-frame scans over >1.1s, hat cleanly disappears
+        mgr.reconcileDetections(emptyList(), doneMs = 3650L, frameW, frameH, fullRegion, exhaustive = false)
+        mgr.reconcileDetections(emptyList(), doneMs = 4050L, frameW, frameH, fullRegion, exhaustive = false)
+        val afterGone = mgr.reconcileDetections(emptyList(), doneMs = 4500L, frameW, frameH, fullRegion, exhaustive = false)
+        assertEquals("Hat should disappear cleanly once person leaves for 3+ full scans", 0, afterGone.size)
+    }
 }

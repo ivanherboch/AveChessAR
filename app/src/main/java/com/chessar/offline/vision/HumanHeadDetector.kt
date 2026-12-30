@@ -53,51 +53,45 @@ data class ScoredPersonHead(
     val head: DetectedHead
 )
 
-/**
- * Multi-Scale 360-degree offline multi-human head tracker (AveChessAR v2.1):
- * 1. Bundled offline ML Kit Face Detection (`minFaceSize = 0.03f`): frontal & 3/4 face boxes + exact roll angle.
- * 2. Universal FP32 YOLO11s-pose ONNX (`human_pose.onnx`, 480x480) with **2-Stage SAHI Multi-Scale Zoom**:
- *    - Live AR (`exhaustive = false`): Full-frame pass + rotating overlapping horizon zoom tile + adaptive
- *      2.2x fine cluster zoom around distant groups, fused at 60 FPS via Lucas-Kanade optical flow.
- *    - HD Photo Capture (`exhaustive = true`): Synchronous full-pyramid SAHI sweep (all horizon tiles +
- *      up to 2 fine distant-cluster zoom tiles) so every person — near, far, child, profile, back-of-head,
- *      or partially behind a pillar/table — receives a properly scaled 3D red hat.
- * 3. Upper-body keypoint occluded-person recovery + dual Person-Box IoU & Head-Space NMS.
- */
-class HumanHeadDetector(
-    context: Context,
-    private val ortEnv: OrtEnvironment
-) : AutoCloseable {
-
-    private val faceDetector: FaceDetector = FaceDetection.getClient(
-        FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setMinFaceSize(0.03f)
-            .enableTracking()
-            .build()
-    )
-
-    private val poseSession: OrtSession?
-    private val poseInputName: String?
-    private val poseSessionLock = Any()
-    private val rotatingTileCounter = AtomicInteger(0)
-
-    private val tracksLock = Any()
-    private val activeTracks = mutableListOf<HeadTrack>()
-    private var nextTrackId = 1
-    private var prevGray: Mat? = null
-
-    companion object {
-        const val MODEL_ASSET = "models/human_pose.onnx"
-        const val INPUT_SIZE = 480
-        private const val TRACK_GRACE_NEAR_MS = 700L
-        private const val TRACK_GRACE_FAR_MS = 1650L
+data class ScannedHeadRegion(
+    val x0: Int,
+    val y0: Int,
+    val x1: Int,
+    val y1: Int,
+    val isFullFrame: Boolean
+) {
+    fun coversTrack(head: DetectedHead, frameW: Float): Boolean {
+        if (isFullFrame) {
+            // Unzoomed full-frame pass reliably covers near & mid-ground heads (>= 6.5% of frame width).
+            // Small distant heads (< 6.5% of frame width) are only expected inside zoomed SAHI tiles!
+            return head.width >= frameW * 0.065f
+        }
+        val padX = (x1 - x0) * 0.08f
+        val padY = (y1 - y0) * 0.08f
+        val inside = head.centerX in (x0 + padX)..(x1 - padX) &&
+            head.topY in (y0 + padY)..(y1 - padY)
+        val fitsInTile = head.width <= (x1 - x0) * 0.55f
+        return inside && fitsInTile
     }
+}
 
+/**
+ * Pure-Kotlin multi-human track state machine with:
+ * - Post-inference completion timestamping (`doneMs`) so long inference latency NEVER pre-expires tracks.
+ * - Region-aware missed-scan counting (`missedScans < 3`) so alternating full-frame / SAHI zoom tiles
+ *   and brief 360°-turn motion blur never cause blinking or premature disappearance.
+ */
+class HumanHeadTrackManager(
+    private val nearGraceMs: Long = 2800L,
+    private val farGraceMs: Long = 4800L,
+    private val minRemovalAgeMs: Long = 1100L,
+    private val maxMissedScans: Int = 3
+) {
     private class HeadTrack(
         val id: Int,
         var head: DetectedHead,
-        var lastAiSeenMs: Long
+        var lastAiSeenMs: Long,
+        var missedScans: Int = 0
     ) {
         val fx = OneEuroFilter(minCutoff = 2.4f, beta = 0.045f)
         val fy = OneEuroFilter(minCutoff = 2.4f, beta = 0.045f)
@@ -115,9 +109,174 @@ class HumanHeadDetector(
                 trackId = id
             )
             head = smoothed
-            if (fromAi) lastAiSeenMs = nowMs
+            if (fromAi) {
+                lastAiSeenMs = nowMs
+                missedScans = 0
+            }
             return smoothed
         }
+    }
+
+    private val activeTracks = mutableListOf<HeadTrack>()
+    private var nextTrackId = 1
+
+    fun currentHeads(): List<DetectedHead> = activeTracks.map { it.head }
+
+    fun isEmpty(): Boolean = activeTracks.isEmpty()
+
+    fun clear() {
+        activeTracks.clear()
+    }
+
+    fun pruneExpired(nowMs: Long, frameW: Float, frameH: Float) {
+        activeTracks.removeAll { tr ->
+            val h = tr.head
+            val offScreen = frameW > 16f && frameH > 16f && (
+                h.centerX < -h.width * 0.65f ||
+                    h.centerX > frameW + h.width * 0.65f ||
+                    h.topY < -h.height * 1.1f ||
+                    h.topY > frameH + h.height * 0.25f
+                )
+            val age = nowMs - tr.lastAiSeenMs
+            val maxGrace = if (frameW > 16f && h.width < frameW * 0.065f) farGraceMs else nearGraceMs
+            val missedOut = tr.missedScans >= maxMissedScans && age >= minRemovalAgeMs
+            offScreen || missedOut || age > maxGrace
+        }
+    }
+
+    fun applyOpticalFlowShifts(
+        shifts: List<Pair<Float, Float>?>,
+        nowMs: Long,
+        frameW: Float,
+        frameH: Float
+    ): List<DetectedHead> {
+        val timestampSec = nowMs / 1000.0
+        for (i in activeTracks.indices) {
+            val shift = shifts.getOrNull(i) ?: continue
+            val cur = activeTracks[i].head
+            val shifted = cur.copy(
+                centerX = cur.centerX + shift.first,
+                topY = cur.topY + shift.second
+            )
+            activeTracks[i].smoothUpdate(shifted, timestampSec, nowMs, fromAi = false)
+        }
+        pruneExpired(nowMs, frameW, frameH)
+        return currentHeads()
+    }
+
+    fun reconcileDetections(
+        detections: List<DetectedHead>,
+        doneMs: Long,
+        frameW: Float,
+        frameH: Float,
+        scannedRegions: List<ScannedHeadRegion>,
+        exhaustive: Boolean
+    ): List<DetectedHead> {
+        val timestampSec = doneMs / 1000.0
+        val unmatchedTracks = activeTracks.indices.toMutableSet()
+        val unmatchedDets = detections.indices.toMutableSet()
+
+        while (unmatchedTracks.isNotEmpty() && unmatchedDets.isNotEmpty()) {
+            var bestTi = -1
+            var bestDi = -1
+            var bestDist = Float.MAX_VALUE
+
+            for (ti in unmatchedTracks) {
+                val tr = activeTracks[ti].head
+                val maxGate = max(tr.width * 2.15f, 85f)
+                for (di in unmatchedDets) {
+                    val d = detections[di]
+                    val sizeRatio = max(tr.width, d.width) / max(10f, min(tr.width, d.width))
+                    if (sizeRatio > 2.8f) continue
+                    val dist = hypot((d.centerX - tr.centerX).toDouble(), (d.topY - tr.topY).toDouble()).toFloat()
+                    if (dist < maxGate && dist < bestDist) {
+                        bestDist = dist
+                        bestTi = ti
+                        bestDi = di
+                    }
+                }
+            }
+            if (bestTi < 0) break
+
+            val track = activeTracks[bestTi]
+            val det = detections[bestDi]
+            val mergedRoll = if (abs(det.rollDegrees) < 0.01f) track.head.rollDegrees * 0.85f else det.rollDegrees
+            track.smoothUpdate(det.copy(rollDegrees = mergedRoll), timestampSec, doneMs, fromAi = true)
+            unmatchedTracks.remove(bestTi)
+            unmatchedDets.remove(bestDi)
+        }
+
+        // Increment missedScans ONLY on unmatched tracks that lay inside a region actually scanned on this pass
+        for (ti in unmatchedTracks) {
+            val tr = activeTracks[ti]
+            if (exhaustive || scannedRegions.any { it.coversTrack(tr.head, frameW) }) {
+                tr.missedScans++
+            }
+        }
+
+        for (di in unmatchedDets) {
+            val det = detections[di]
+            val track = HeadTrack(nextTrackId++, det, doneMs, missedScans = 0)
+            track.smoothUpdate(det, timestampSec, doneMs, fromAi = true)
+            activeTracks.add(track)
+        }
+
+        pruneExpired(doneMs, frameW, frameH)
+
+        if (exhaustive) {
+            // For HD photo capture, return sharp detected positions + any active un-conflicting live tracks
+            val photoHeads = ArrayList<DetectedHead>(detections.size + activeTracks.size)
+            photoHeads.addAll(detections)
+            for (tr in activeTracks) {
+                val th = tr.head
+                val covered = photoHeads.any { dh ->
+                    val maxW = max(dh.width, th.width)
+                    abs(dh.centerX - th.centerX) < maxW * 0.72f && abs(dh.topY - th.topY) < maxW * 0.95f
+                }
+                if (!covered) photoHeads.add(th)
+            }
+            return photoHeads
+        }
+
+        return currentHeads()
+    }
+}
+
+/**
+ * Multi-Scale 360-degree offline multi-human head tracker (AveChessAR v2.2.1):
+ * - Alternates fast single-pass Full-Frame ticks and single-pass SAHI Zoom-Tile ticks in live AR
+ *   (cutting per-tick CPU latency by 3x so tracks refresh rapidly with zero flicker).
+ * - Forward-propagates async AI head detections from `keyframeGray` to the latest 60 FPS `prevGray`
+ *   via Lucas-Kanade optical flow and stamps completion time `doneMs` AFTER inference finishes.
+ * - Sweeps the full 2-stage SAHI tile pyramid synchronously on HD Photo Capture (`exhaustive = true`).
+ */
+class HumanHeadDetector(
+    context: Context,
+    private val ortEnv: OrtEnvironment
+) : AutoCloseable {
+
+    private val faceDetector: FaceDetector = FaceDetection.getClient(
+        FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setMinFaceSize(0.03f)
+            .enableTracking()
+            .build()
+    )
+
+    private val poseSession: OrtSession?
+    private val poseInputName: String?
+    private val poseSessionLock = Any()
+    private val liveTickCounter = AtomicInteger(0)
+    private val zoomSectorCounter = AtomicInteger(0)
+    @Volatile private var lastDistantClusterCenter: Pair<Float, Float>? = null
+
+    private val tracksLock = Any()
+    private val trackManager = HumanHeadTrackManager()
+    private var prevGray: Mat? = null
+
+    companion object {
+        const val MODEL_ASSET = "models/human_pose.onnx"
+        const val INPUT_SIZE = 480
     }
 
     init {
@@ -139,19 +298,16 @@ class HumanHeadDetector(
     }
 
     /**
-     * Runs ML Kit Face Detection + multi-scale YOLO11s-pose FP32, merges frontal + distant/profile/back/occluded
-     * heads, and reconciles them with persistent smoothed tracks.
-     *
-     * @param exhaustive When `true` (used on HD photo capture), sweeps ALL horizon & distant-cluster zoom tiles
-     *                   in one pass so zero background humans are missed.
+     * Runs ML Kit Face Detection + YOLO11s-pose FP32, forward-warps detections from [keyframeGray] to the
+     * latest 60 FPS camera frame, and updates persistent tracks using post-inference completion time.
      */
     fun detectAndUpdateTracks(
         frameBitmap: Bitmap,
-        nowMs: Long,
+        keyframeGray: Mat? = null,
         exhaustive: Boolean = false
     ): List<DetectedHead> {
         val mlKitHeads = detectWithMlKit(frameBitmap)
-        val poseHeads = detectWithMultiScalePoseOnnx(frameBitmap, exhaustive)
+        val (poseHeads, scannedRegions) = detectWithMultiScalePoseOnnx(frameBitmap, exhaustive)
 
         // Fuse: ML Kit faces take priority for frontal precision; add non-overlapping YOLO pose heads
         val merged = ArrayList<DetectedHead>(mlKitHeads.size + poseHeads.size)
@@ -166,80 +322,39 @@ class HumanHeadDetector(
             }
         }
 
-        if (exhaustive) {
-            // On photo capture, also retain any currently tracked head that didn't conflict, and return sharp positions
-            synchronized(tracksLock) {
-                val activeSnapshot = activeTracks
-                    .filter { nowMs - it.lastAiSeenMs <= TRACK_GRACE_FAR_MS }
-                    .map { it.head }
-                for (th in activeSnapshot) {
-                    val alreadyCovered = merged.any { dh ->
-                        val maxW = max(dh.width, th.width)
-                        abs(dh.centerX - th.centerX) < maxW * 0.72f && abs(dh.topY - th.topY) < maxW * 0.95f
-                    }
-                    if (!alreadyCovered) {
-                        merged.add(th)
-                    }
-                }
-            }
-        }
-
         val frameW = frameBitmap.width.toFloat()
-        val timestampSec = nowMs / 1000.0
+        val frameH = frameBitmap.height.toFloat()
+        val doneMs = System.currentTimeMillis()
+
         synchronized(tracksLock) {
-            val unmatchedTracks = activeTracks.indices.toMutableSet()
-            val unmatchedDets = merged.indices.toMutableSet()
-
-            while (unmatchedTracks.isNotEmpty() && unmatchedDets.isNotEmpty()) {
-                var bestTi = -1
-                var bestDi = -1
-                var bestDist = Float.MAX_VALUE
-
-                for (ti in unmatchedTracks) {
-                    val tr = activeTracks[ti].head
-                    val maxGate = max(tr.width * 1.65f, 42f)
-                    for (di in unmatchedDets) {
-                        val d = merged[di]
-                        // Prevent a distant small head from stealing a large foreground track or vice-versa
-                        val sizeRatio = max(tr.width, d.width) / max(10f, min(tr.width, d.width))
-                        if (sizeRatio > 2.4f) continue
-                        val dist = hypot((d.centerX - tr.centerX).toDouble(), (d.topY - tr.topY).toDouble()).toFloat()
-                        if (dist < maxGate && dist < bestDist) {
-                            bestDist = dist
-                            bestTi = ti
-                            bestDi = di
-                        }
-                    }
-                }
-                if (bestTi < 0) break
-
-                val track = activeTracks[bestTi]
-                val det = merged[bestDi]
-                val mergedRoll = if (abs(det.rollDegrees) < 0.01f) track.head.rollDegrees * 0.85f else det.rollDegrees
-                track.smoothUpdate(det.copy(rollDegrees = mergedRoll), timestampSec, nowMs, fromAi = true)
-                unmatchedTracks.remove(bestTi)
-                unmatchedDets.remove(bestDi)
+            val latestGray = prevGray
+            val alignedDetections = if (
+                !exhaustive &&
+                merged.isNotEmpty() &&
+                keyframeGray != null &&
+                latestGray != null &&
+                keyframeGray.size() == latestGray.size()
+            ) {
+                warpHeadsBetweenFrames(merged, keyframeGray, latestGray)
+            } else {
+                merged
             }
 
-            for (di in unmatchedDets) {
-                val det = merged[di]
-                val track = HeadTrack(nextTrackId++, det, nowMs)
-                track.smoothUpdate(det, timestampSec, nowMs, fromAi = true)
-                activeTracks.add(track)
-            }
-
-            activeTracks.removeAll { tr ->
-                val grace = if (tr.head.width < frameW * 0.055f) TRACK_GRACE_FAR_MS else TRACK_GRACE_NEAR_MS
-                nowMs - tr.lastAiSeenMs > grace
-            }
-            return if (exhaustive) merged else activeTracks.map { it.head }
+            return trackManager.reconcileDetections(
+                detections = alignedDetections,
+                doneMs = doneMs,
+                frameW = frameW,
+                frameH = frameH,
+                scannedRegions = scannedRegions,
+                exhaustive = exhaustive
+            )
         }
     }
 
     private fun detectWithMlKit(bitmap: Bitmap): List<DetectedHead> {
         return try {
             val image = InputImage.fromBitmap(bitmap, 0)
-            val faces = Tasks.await(faceDetector.process(image), 140, TimeUnit.MILLISECONDS)
+            val faces = Tasks.await(faceDetector.process(image), 250, TimeUnit.MILLISECONDS)
             faces.map { face ->
                 val box = face.boundingBox
                 DetectedHead(
@@ -255,20 +370,20 @@ class HumanHeadDetector(
         }
     }
 
-    private fun detectWithMultiScalePoseOnnx(bitmap: Bitmap, exhaustive: Boolean): List<DetectedHead> {
-        val sess = poseSession ?: return emptyList()
-        val inName = poseInputName ?: return emptyList()
+    private fun detectWithMultiScalePoseOnnx(
+        bitmap: Bitmap,
+        exhaustive: Boolean
+    ): Pair<List<DetectedHead>, List<ScannedHeadRegion>> {
+        val sess = poseSession ?: return emptyList<DetectedHead>() to emptyList()
+        val inName = poseInputName ?: return emptyList<DetectedHead>() to emptyList()
         val iw = bitmap.width
         val ih = bitmap.height
-        if (iw < 32 || ih < 32) return emptyList()
+        if (iw < 32 || ih < 32) return emptyList<DetectedHead>() to emptyList()
 
         return try {
             val allCandidates = ArrayList<ScoredPersonHead>(24)
+            val scanned = ArrayList<ScannedHeadRegion>(6)
 
-            // 1. Always run Full-Frame pass
-            allCandidates.addAll(runSinglePoseTile(sess, inName, bitmap, 0, 0, iw, ih, isFullFrame = true))
-
-            // 2. Overlapping Mid-Horizon SAHI Zoom Tiles (y in [0.16H .. 0.60H])
             val yTop = (ih * 0.16f).roundToInt().coerceIn(0, ih - 16)
             val yBot = (ih * 0.60f).roundToInt().coerceIn(yTop + 16, ih)
             val horizonTiles = arrayOf(
@@ -278,53 +393,80 @@ class HumanHeadDetector(
             )
 
             if (exhaustive) {
+                // HD Photo Capture: Exhaustive 2-stage SAHI sweep (Full + 3 Horizon Tiles + up to 2 Fine Cluster Tiles)
+                allCandidates.addAll(runSinglePoseTile(sess, inName, bitmap, 0, 0, iw, ih, isFullFrame = true))
+                scanned.add(ScannedHeadRegion(0, 0, iw, ih, isFullFrame = true))
+
                 for (t in horizonTiles) {
                     if (t[2] - t[0] >= 32 && t[3] - t[1] >= 32) {
                         allCandidates.addAll(runSinglePoseTile(sess, inName, bitmap, t[0], t[1], t[2], t[3], isFullFrame = false))
+                        scanned.add(ScannedHeadRegion(t[0], t[1], t[2], t[3], isFullFrame = false))
+                    }
+                }
+
+                val clusterCenters = ArrayList<Pair<Float, Float>>(2)
+                for (cand in allCandidates.sortedByDescending { it.score }) {
+                    if ((cand.x2 - cand.x1) < iw * 0.12f) {
+                        val cx = (cand.x1 + cand.x2) * 0.5f
+                        val cy = (cand.y1 + cand.y2) * 0.5f
+                        if (clusterCenters.all { (px, py) -> abs(cx - px) > iw * 0.16f || abs(cy - py) > ih * 0.16f }) {
+                            clusterCenters.add(cx to cy)
+                            if (clusterCenters.size >= 2) break
+                        }
+                    }
+                }
+                val zw = (iw * 0.24f).roundToInt().coerceAtLeast(64)
+                val zh = (ih * 0.24f).roundToInt().coerceAtLeast(64)
+                if (zw < iw && zh < ih) {
+                    for ((cx, cy) in clusterCenters) {
+                        val x0 = (cx - zw * 0.45f).roundToInt().coerceIn(0, iw - zw)
+                        val y0 = (cy - zh * 0.48f).roundToInt().coerceIn(0, ih - zh)
+                        allCandidates.addAll(runSinglePoseTile(sess, inName, bitmap, x0, y0, x0 + zw, y0 + zh, isFullFrame = false))
+                        scanned.add(ScannedHeadRegion(x0, y0, x0 + zw, y0 + zh, isFullFrame = false))
                     }
                 }
             } else {
-                // Live video: sweep 1 rotating horizon tile per tick so all 3 sectors refresh every ~200 ms!
-                val t = horizonTiles[(rotatingTileCounter.getAndIncrement() and 0x7FFFFFFF) % horizonTiles.size]
-                if (t[2] - t[0] >= 32 && t[3] - t[1] >= 32) {
-                    allCandidates.addAll(runSinglePoseTile(sess, inName, bitmap, t[0], t[1], t[2], t[3], isFullFrame = false))
-                }
-            }
-
-            // 3. Stage-2 Fine 2.2x Optical Zoom around distant small-person clusters (boxW < 0.12 * iw)
-            val maxFineClusters = if (exhaustive) 2 else 1
-            val clusterCenters = ArrayList<Pair<Float, Float>>(maxFineClusters)
-            val sortedSoFar = allCandidates.sortedByDescending { it.score }
-            for (cand in sortedSoFar) {
-                val bw = cand.x2 - cand.x1
-                if (bw < iw * 0.12f) {
-                    val cx = (cand.x1 + cand.x2) * 0.5f
-                    val cy = (cand.y1 + cand.y2) * 0.5f
-                    val distinct = clusterCenters.all { (px, py) ->
-                        abs(cx - px) > iw * 0.16f || abs(cy - py) > ih * 0.16f
+                // Live 60 FPS AR: Run ONLY ONE fast ONNX pass per tick!
+                // Even ticks (0, 2, 4...) -> Full-Frame pass (keeps foreground/midground locked at ~4-6 Hz)
+                // Odd ticks  (1, 3, 5...) -> 1 Rotating SAHI Zoom Tile (discovers & refreshes distant crowd heads)
+                val tick = liveTickCounter.getAndIncrement() and 0x7FFFFFFF
+                if (tick % 2 == 0) {
+                    val dets = runSinglePoseTile(sess, inName, bitmap, 0, 0, iw, ih, isFullFrame = true)
+                    allCandidates.addAll(dets)
+                    scanned.add(ScannedHeadRegion(0, 0, iw, ih, isFullFrame = true))
+                    val small = dets.firstOrNull { (it.x2 - it.x1) < iw * 0.12f }
+                    if (small != null) {
+                        lastDistantClusterCenter = ((small.x1 + small.x2) * 0.5f) to ((small.y1 + small.y2) * 0.5f)
                     }
-                    if (distinct) {
-                        clusterCenters.add(cx to cy)
-                        if (clusterCenters.size >= maxFineClusters) break
+                } else {
+                    val cluster = lastDistantClusterCenter
+                    val totalSlots = if (cluster != null) horizonTiles.size + 1 else horizonTiles.size
+                    val slot = (zoomSectorCounter.getAndIncrement() and 0x7FFFFFFF) % totalSlots
+                    val rect = if (slot < horizonTiles.size) {
+                        horizonTiles[slot]
+                    } else {
+                        val (cx, cy) = cluster!!
+                        val zw = (iw * 0.24f).roundToInt().coerceIn(64, iw)
+                        val zh = (ih * 0.24f).roundToInt().coerceIn(64, ih)
+                        val x0 = (cx - zw * 0.45f).roundToInt().coerceIn(0, (iw - zw).coerceAtLeast(0))
+                        val y0 = (cy - zh * 0.48f).roundToInt().coerceIn(0, (ih - zh).coerceAtLeast(0))
+                        intArrayOf(x0, y0, (x0 + zw).coerceAtMost(iw), (y0 + zh).coerceAtMost(ih))
+                    }
+                    if (rect[2] - rect[0] >= 32 && rect[3] - rect[1] >= 32) {
+                        val dets = runSinglePoseTile(sess, inName, bitmap, rect[0], rect[1], rect[2], rect[3], isFullFrame = false)
+                        allCandidates.addAll(dets)
+                        scanned.add(ScannedHeadRegion(rect[0], rect[1], rect[2], rect[3], isFullFrame = false))
+                        val small = dets.firstOrNull { (it.x2 - it.x1) < iw * 0.12f }
+                        if (small != null) {
+                            lastDistantClusterCenter = ((small.x1 + small.x2) * 0.5f) to ((small.y1 + small.y2) * 0.5f)
+                        }
                     }
                 }
             }
 
-            val zw = (iw * 0.24f).roundToInt().coerceAtLeast(64)
-            val zh = (ih * 0.24f).roundToInt().coerceAtLeast(64)
-            if (zw < iw && zh < ih) {
-                for ((cx, cy) in clusterCenters) {
-                    val x0 = (cx - zw * 0.45f).roundToInt().coerceIn(0, iw - zw)
-                    val y0 = (cy - zh * 0.48f).roundToInt().coerceIn(0, ih - zh)
-                    allCandidates.addAll(
-                        runSinglePoseTile(sess, inName, bitmap, x0, y0, x0 + zw, y0 + zh, isFullFrame = false)
-                    )
-                }
-            }
-
-            deduplicateMultiScalePersonHeads(allCandidates)
+            deduplicateMultiScalePersonHeads(allCandidates) to scanned
         } catch (_: Exception) {
-            emptyList()
+            emptyList<DetectedHead>() to emptyList()
         }
     }
 
@@ -367,98 +509,123 @@ class HumanHeadDetector(
     }
 
     /**
-     * Ultra-fast (~3 ms) per-frame Lucas-Kanade optical flow update for all active heads.
+     * Ultra-fast (~2-3 ms) per-frame Lucas-Kanade optical flow update for all active heads.
      */
     fun trackHeadsWithOpticalFlow(currentGray: Mat, nowMs: Long): List<DetectedHead> {
-        val timestampSec = nowMs / 1000.0
         synchronized(tracksLock) {
             val imgW = currentGray.cols().toFloat()
             val imgH = currentGray.rows().toFloat()
-            activeTracks.removeAll { tr ->
-                val grace = if (tr.head.width < imgW * 0.055f) TRACK_GRACE_FAR_MS else TRACK_GRACE_NEAR_MS
-                nowMs - tr.lastAiSeenMs > grace
-            }
+            trackManager.pruneExpired(nowMs, imgW, imgH)
             val pGray = prevGray
-            if (pGray == null || pGray.size() != currentGray.size() || activeTracks.isEmpty()) {
+            val currentTracks = trackManager.currentHeads()
+            if (pGray == null || pGray.size() != currentGray.size() || currentTracks.isEmpty()) {
                 updatePrevGrayLocked(currentGray)
-                return activeTracks.map { it.head }
+                return currentTracks
             }
 
-            val allPts = ArrayList<Point>(activeTracks.size * 9)
-            val trackRanges = ArrayList<IntRange>(activeTracks.size)
+            val shifts = computeOpticalFlowHeadShifts(currentTracks, pGray, currentGray, maxDispFraction = 0.14f)
+            updatePrevGrayLocked(currentGray)
+            return trackManager.applyOpticalFlowShifts(shifts, nowMs, imgW, imgH)
+        }
+    }
 
-            for (track in activeTracks) {
-                val h = track.head
-                val startIdx = allPts.size
-                for (gy in 0..2) {
-                    for (gx in -1..1) {
-                        val px = (h.centerX + gx * h.width * 0.28f).coerceIn(4f, (imgW - 5f).coerceAtLeast(4f))
-                        val py = (h.topY + h.height * (0.18f + gy * 0.26f)).coerceIn(4f, (imgH - 5f).coerceAtLeast(4f))
-                        allPts.add(Point(px.toDouble(), py.toDouble()))
-                    }
+    /**
+     * Forward-warps detections from an async AI keyframe (`fromGray`) onto the latest 60 FPS frame (`toGray`)
+     * so newly finished AI detections align with the person's current head position with zero backward jump.
+     */
+    private fun warpHeadsBetweenFrames(
+        heads: List<DetectedHead>,
+        fromGray: Mat,
+        toGray: Mat
+    ): List<DetectedHead> {
+        val imgW = toGray.cols().toFloat()
+        val imgH = toGray.rows().toFloat()
+        val shifts = computeOpticalFlowHeadShifts(heads, fromGray, toGray, maxDispFraction = 0.30f)
+        return heads.mapIndexed { idx, h ->
+            val sh = shifts.getOrNull(idx) ?: return@mapIndexed h
+            h.copy(
+                centerX = (h.centerX + sh.first).coerceIn(0f, imgW),
+                topY = (h.topY + sh.second).coerceIn(-h.height * 0.5f, imgH)
+            )
+        }
+    }
+
+    private fun computeOpticalFlowHeadShifts(
+        heads: List<DetectedHead>,
+        fromGray: Mat,
+        toGray: Mat,
+        maxDispFraction: Float
+    ): List<Pair<Float, Float>?> {
+        if (heads.isEmpty()) return emptyList()
+        val imgW = toGray.cols().toFloat()
+        val imgH = toGray.rows().toFloat()
+        val allPts = ArrayList<Point>(heads.size * 9)
+        val ranges = ArrayList<IntRange>(heads.size)
+
+        for (h in heads) {
+            val startIdx = allPts.size
+            for (gy in 0..2) {
+                for (gx in -1..1) {
+                    val px = (h.centerX + gx * h.width * 0.28f).coerceIn(4f, (imgW - 5f).coerceAtLeast(4f))
+                    val py = (h.topY + h.height * (0.18f + gy * 0.26f)).coerceIn(4f, (imgH - 5f).coerceAtLeast(4f))
+                    allPts.add(Point(px.toDouble(), py.toDouble()))
                 }
-                trackRanges.add(startIdx until allPts.size)
             }
+            ranges.add(startIdx until allPts.size)
+        }
 
-            val prevPts = MatOfPoint2f(*allPts.toTypedArray())
-            val nextPts = MatOfPoint2f()
-            val status = MatOfByte()
-            val err = MatOfFloat()
+        val prevPts = MatOfPoint2f(*allPts.toTypedArray())
+        val nextPts = MatOfPoint2f()
+        val status = MatOfByte()
+        val err = MatOfFloat()
 
-            try {
-                Video.calcOpticalFlowPyrLK(
-                    pGray,
-                    currentGray,
-                    prevPts,
-                    nextPts,
-                    status,
-                    err,
-                    Size(17.0, 17.0),
-                    2,
-                    TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 15, 0.05)
-                )
+        return try {
+            Video.calcOpticalFlowPyrLK(
+                fromGray,
+                toGray,
+                prevPts,
+                nextPts,
+                status,
+                err,
+                Size(21.0, 21.0),
+                3,
+                TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 18, 0.04)
+            )
 
-                val st = status.toArray()
-                val pArr = prevPts.toArray()
-                val nArr = nextPts.toArray()
+            val st = status.toArray()
+            val pArr = prevPts.toArray()
+            val nArr = nextPts.toArray()
 
-                for (tIdx in activeTracks.indices) {
-                    val range = trackRanges[tIdx]
-                    val dxs = ArrayList<Float>(9)
-                    val dys = ArrayList<Float>(9)
-                    for (i in range) {
-                        if (i < st.size && st[i].toInt() == 1) {
-                            val dx = (nArr[i].x - pArr[i].x).toFloat()
-                            val dy = (nArr[i].y - pArr[i].y).toFloat()
-                            if (abs(dx) < imgW * 0.12f && abs(dy) < imgH * 0.12f) {
-                                dxs.add(dx)
-                                dys.add(dy)
-                            }
+            ranges.map { range ->
+                val dxs = ArrayList<Float>(9)
+                val dys = ArrayList<Float>(9)
+                for (i in range) {
+                    if (i < st.size && st[i].toInt() == 1) {
+                        val dx = (nArr[i].x - pArr[i].x).toFloat()
+                        val dy = (nArr[i].y - pArr[i].y).toFloat()
+                        if (abs(dx) < imgW * maxDispFraction && abs(dy) < imgH * maxDispFraction) {
+                            dxs.add(dx)
+                            dys.add(dy)
                         }
                     }
-                    if (dxs.size >= 3) {
-                        dxs.sort(); dys.sort()
-                        val medDx = dxs[dxs.size / 2]
-                        val medDy = dys[dys.size / 2]
-                        val cur = activeTracks[tIdx].head
-                        val shifted = cur.copy(
-                            centerX = (cur.centerX + medDx).coerceIn(0f, imgW),
-                            topY = (cur.topY + medDy).coerceIn(0f, imgH)
-                        )
-                        activeTracks[tIdx].smoothUpdate(shifted, timestampSec, nowMs, fromAi = false)
-                    }
                 }
-            } finally {
-                prevPts.release(); nextPts.release(); status.release(); err.release()
-                updatePrevGrayLocked(currentGray)
+                if (dxs.size >= 3) {
+                    dxs.sort(); dys.sort()
+                    dxs[dxs.size / 2] to dys[dys.size / 2]
+                } else {
+                    null
+                }
             }
-
-            return activeTracks.map { it.head }
+        } catch (_: Exception) {
+            List(heads.size) { null }
+        } finally {
+            prevPts.release(); nextPts.release(); status.release(); err.release()
         }
     }
 
     fun resetTracks() = synchronized(tracksLock) {
-        activeTracks.clear()
+        trackManager.clear()
+        lastDistantClusterCenter = null
         prevGray?.release()
         prevGray = null
     }
@@ -522,7 +689,7 @@ class HumanHeadDetector(
         synchronized(tracksLock) {
             prevGray?.release()
             prevGray = null
-            activeTracks.clear()
+            trackManager.clear()
         }
         runCatching { faceDetector.close() }
         synchronized(poseSessionLock) {
@@ -611,7 +778,6 @@ fun decodePoseTileCandidates(
         val effectiveScore = if (rawScore >= confThreshold) {
             rawScore
         } else {
-            // Recover pillar/table/crowd-occluded humans only when facial + upper-body keypoints confirm a real head
             if (faceVis < 0.48f || upperSorted[2] < 0.60f) continue
             val top3Mean = (upperSorted[0] + upperSorted[1] + upperSorted[2]) / 3f
             max(rawScore, 0.40f * rawScore + 0.60f * top3Mean)
@@ -628,9 +794,7 @@ fun decodePoseTileCandidates(
         val by2 = (cy + bh * 0.5f).coerceIn(0f, imgH.toFloat())
 
         if (!isFullFrame) {
-            // Skip partial boxes whose head top was sliced off by an interior top tile edge
             if (tileY0 > 4 && by1 <= tileY0 + 4f && maxHeadVis < 0.60f) continue
-            // Skip giant boxes filling >82% of a zoom tile (already captured cleanly by the full-frame pass)
             if ((bx2 - bx1) > tileW * 0.82f && (by2 - by1) > tileH * 0.82f) continue
         }
 
@@ -658,10 +822,6 @@ fun decodePoseTileCandidates(
     return kept
 }
 
-/**
- * Merges multi-scale full-frame + SAHI zoom-tile detections using BOTH Person-Box IoU and Head-Center proximity,
- * eliminating cross-tile duplicates while preserving adjacent people standing shoulder-to-shoulder in a group.
- */
 fun deduplicateMultiScalePersonHeads(candidates: List<ScoredPersonHead>): List<DetectedHead> {
     if (candidates.isEmpty()) return emptyList()
     val sorted = candidates.sortedByDescending { it.score }
@@ -712,7 +872,6 @@ fun extractHeadFromPose(
     val headKpts = listOfNotNull(nose, lEye, rEye, lEar, rEar)
     if (headKpts.isEmpty() && shoulderDist == null) return null
 
-    // Reject neck-cropped torsos where no head keypoints exist and bbox top is right at shoulder level
     if (headKpts.isEmpty() && lSh != null && rSh != null && shoulderDist != null) {
         val shY = min(lSh.y, rSh.y)
         if (shY - y1 < shoulderDist * 0.22f) return null
@@ -727,15 +886,12 @@ fun extractHeadFromPose(
         hypot((singleEar.x - frontFacePt.x).toDouble(), (singleEar.y - frontFacePt.y).toDouble()).toFloat()
     } else 0f
 
-    // Detect 3/4 or side-profile pose where eyes are foreshortened and only one ear is visible
     val isSideProfile = singleEar != null && frontFacePt != null &&
         (lEar == null || rEar == null) &&
         (lEye == null || rEye == null || eyeSpan < earToFaceDist * 0.95f)
 
-    // Yaw-invariant anatomical head width floor (~1/7.5 of standing body height, bounded by boxW)
     val anatomicalFloor = min(boxW * 0.52f, max(boxW * 0.32f, boxH * 0.132f))
 
-    // 1. Cranium width (immune to foreshortened profile eye-pairs and safe for distant small boxes!)
     val rawWidth = when {
         lEar != null && rEar != null ->
             max(anatomicalFloor * 0.85f, hypot((lEar.x - rEar.x).toDouble(), (lEar.y - rEar.y).toDouble()).toFloat() * 1.16f)
@@ -754,7 +910,6 @@ fun extractHeadFromPose(
     val headWidth = rawWidth.coerceIn(minHeadW, maxHeadW)
     val headHeight = headWidth * 1.15f
 
-    // 2. True 3D cranium horizontal center (shifts from nose tip toward ear/occiput in side profile!)
     val centerX = when {
         lEar != null && rEar != null -> (lEar.x + rEar.x) * 0.5f
         isSideProfile -> {
@@ -769,7 +924,6 @@ fun extractHeadFromPose(
         else -> (x1 + x2) * 0.5f
     }
 
-    // 3. Vertical crown/brim placement fusing person bbox top (y1 = hair crown) with eye/ear height
     val isBackOfHead = nose == null && lEye == null && rEye == null
     val eyePts = listOfNotNull(lEye, rEye)
     val earPts = listOfNotNull(lEar, rEar)
@@ -793,7 +947,6 @@ fun extractHeadFromPose(
     val maxTopY = max(minTopY, y2)
     val topY = (desiredBrimY - headHeight * 0.11f).coerceIn(minTopY, maxTopY)
 
-    // 4. Head roll angle (guarded by minimum frontal baseline so foreshortened profile eyes never twist the hat!)
     val rollDegrees = when {
         !isSideProfile && lEye != null && rEye != null -> {
             val leftOnScreen = if (lEye.x <= rEye.x) lEye else rEye

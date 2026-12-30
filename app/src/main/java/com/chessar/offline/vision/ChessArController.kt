@@ -197,7 +197,7 @@ class ChessArController(private val context: Context) {
                 _uiState.update { it.copy(photoFlashCounter = it.photoFlashCounter + 1) }
                 scope.launch(Dispatchers.IO) {
                     val exhaustiveHeads = runCatching {
-                        heads.detectAndUpdateTracks(photoBmp, System.currentTimeMillis(), exhaustive = true)
+                        heads.detectAndUpdateTracks(photoBmp, keyframeGray = null, exhaustive = true)
                     }.getOrDefault(emptyList()).ifEmpty { flowHeads.ifEmpty { snap.detectedHeads } }
                     _uiState.update { it.copy(detectedHeads = exhaustiveHeads) }
 
@@ -230,17 +230,19 @@ class ChessArController(private val context: Context) {
                 }
             }
 
-            // 3. Dispatch 360-degree Human Pose + ML Kit Face AI (~20 Hz) in parallel
+            // 3. Dispatch 360-degree Human Pose + ML Kit Face AI in parallel with forward optical-flow alignment
             if (nowMs - lastHeadAiMs >= 45L && headAiBusy.compareAndSet(false, true)) {
                 lastHeadAiMs = nowMs
                 val headBmp = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                val headGray = grayMat.clone()
                 scope.launch(Dispatchers.Default) {
                     try {
-                        val updatedHeads = heads.detectAndUpdateTracks(headBmp, System.currentTimeMillis())
+                        val updatedHeads = heads.detectAndUpdateTracks(headBmp, keyframeGray = headGray, exhaustive = false)
                         _uiState.update { it.copy(detectedHeads = updatedHeads) }
                     } catch (_: Exception) {
                     } finally {
                         headBmp.recycle()
+                        headGray.release()
                         headAiBusy.set(false)
                     }
                 }
